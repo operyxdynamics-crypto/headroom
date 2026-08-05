@@ -242,7 +242,7 @@ fn sqlite_get_refreshes_idle_ttl() {
 #[test]
 fn sqlite_max_lifetime_caps_sliding_window() {
     // Timing note: the backend stores unix-SECONDS (`as_secs()` truncates)
-    // and purges on `last_accessed + ttl <= now`, so apparent elapsed time
+    // and purges on `last_accessed + ttl < now`, so apparent elapsed time
     // is `floor(t0 + s) - floor(t0)` — it rounds UP by nearly a second
     // depending on where t0 lands within its second. Every margin here is
     // therefore kept a full second clear of the boundary in both
@@ -267,8 +267,12 @@ fn sqlite_max_lifetime_caps_sliding_window() {
     // the idle window or the entry dies of idleness and the assertion below
     // passes without ever exercising the ceiling — the thing under test.
     // 0.7s gaps read as at most 1s apparent, comfortably under the 2s idle
-    // window, while the 4 of them carry total age past 3s.
-    for _ in 0..4 {
+    // window, while the 6 of them carry apparent age to 4s or 5s — clear of
+    // the 3s ceiling for every phase of t0. Six, not four: #2669 made the
+    // purge boundary strict (`created_at + max_lifetime < now`), so an
+    // apparent age of exactly 3s now survives, and 4x0.7s + 0.5s lands on
+    // an apparent 3s whenever `frac(t0) < 0.7`.
+    for _ in 0..6 {
         std::thread::sleep(Duration::from_millis(700));
         let _ = store.get(&hash);
     }
