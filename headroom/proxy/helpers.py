@@ -73,6 +73,9 @@ from headroom.proxy.ccr_golden_policy import (
 from headroom.proxy.ccr_marker_policy import (
     has_new_ccr_markers as _has_new_ccr_markers,
 )
+from headroom.proxy.ccr_marker_policy import (
+    transcript_references_ccr_tool as transcript_references_ccr_tool,  # noqa: F401 - compatibility export
+)
 from headroom.proxy.ccr_session_tracker import SessionCcrTracker as _SessionCcrTracker
 from headroom.proxy.internal_header_policy import (
     INTERNAL_HEADER_PREFIX,
@@ -1719,6 +1722,7 @@ def apply_session_sticky_ccr_tool(
     request_id: str | None,
     existing_tools: list[dict[str, Any]] | None,
     has_compressed_content_this_turn: bool,
+    transcript_requires_tool: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Apply sticky-on CCR retrieval-tool injection per :class:`SessionCcrTracker`.
 
@@ -1729,13 +1733,16 @@ def apply_session_sticky_ccr_tool(
     Logic:
 
       * If ``session_id`` is None: tracker is bypassed and the per-turn
-        ``has_compressed_content_this_turn`` flag drives the decision
-        verbatim (matching legacy behaviour for WS / pre-session paths).
+        ``has_compressed_content_this_turn`` flag (or ``transcript_requires_tool``)
+        drives the decision verbatim (matching legacy behaviour for WS paths).
       * If the session has previously done CCR (``has_done_ccr``):
         ALWAYS inject the recorded golden bytes — even if this turn has
         no fresh compression. That is the load-bearing PR-B7 fix.
-      * Otherwise, inject only when this turn produced compressed content.
-        The first injection records the golden bytes for future turns.
+      * Otherwise, inject when this turn produced compressed content OR
+        ``transcript_requires_tool`` is set (the transcript still names the tool
+        but tracker state was lost — a ``/model`` switch or restart). The first
+        injection records the golden bytes so subsequent turns resume the normal
+        sticky-replay path.
 
     Tools whose name already equals ``CCR_TOOL_NAME`` (e.g. the client
     pre-registered it via MCP) are not re-appended; the client's bytes
@@ -1769,7 +1776,7 @@ def apply_session_sticky_ccr_tool(
 
     # No session_id (e.g. WS path): per-turn decision drives directly.
     if not session_id:
-        if not has_compressed_content_this_turn:
+        if not has_compressed_content_this_turn and not transcript_requires_tool:
             log_tool_injection_decision(
                 provider=provider,
                 session_id=None,
@@ -1783,7 +1790,11 @@ def apply_session_sticky_ccr_tool(
         log_tool_injection_decision(
             provider=provider,
             session_id=None,
-            decision="inject_first_time",
+            decision=(
+                "inject_transcript_recovery"
+                if transcript_requires_tool and not has_compressed_content_this_turn
+                else "inject_first_time"
+            ),
             tool_definition_bytes_count=len(replay.canonical_bytes),
             request_id=request_id,
         )
@@ -1833,8 +1844,10 @@ def apply_session_sticky_ccr_tool(
         )
         return tools_out, True
 
-    # Fresh session — only inject when this turn produced compressed content.
-    if not has_compressed_content_this_turn:
+    # Fresh session — inject when this turn produced compressed content, or when
+    # the transcript still references the tool but tracker state was lost
+    # (transcript recovery: a /model switch or proxy restart).
+    if not has_compressed_content_this_turn and not transcript_requires_tool:
         log_tool_injection_decision(
             provider=provider,
             session_id=session_id,
@@ -1850,7 +1863,11 @@ def apply_session_sticky_ccr_tool(
     log_tool_injection_decision(
         provider=provider,
         session_id=session_id,
-        decision="inject_first_time",
+        decision=(
+            "inject_transcript_recovery"
+            if transcript_requires_tool and not has_compressed_content_this_turn
+            else "inject_first_time"
+        ),
         tool_definition_bytes_count=len(replay.canonical_bytes),
         request_id=request_id,
     )
@@ -2279,6 +2296,14 @@ _TOOL_SEARCH_CORE_TOOLS = frozenset(
 )
 _TOOL_SEARCH_DEFAULT_TYPE = "tool_search_tool_regex_20251119"
 _TOOL_SEARCH_DEFAULT_NAME = "tool_search_tool_regex"
+# Harnesses that defer *client-side* (Claude Code with ENABLE_TOOL_SEARCH) keep the
+# deferred schemas in their own process and ship a plain function tool by this name
+# to load them on demand. Those schemas never reach the request body, so a
+# server-side search cannot see them: injecting one gives the model a second search
+# tool whose index is missing exactly the tools it is hunting for, and an empty
+# result reads as "that MCP server is down". Detected by name because the tool has
+# no ``type`` to match on.
+_CLIENT_SIDE_TOOL_SEARCH_NAMES = frozenset({"toolsearch", "tool_search"})
 # Below this many tools the ~search round-trip isn't worth it (Anthropic's own
 # guidance: standard calling is better under ~10 tools).
 _TOOL_SEARCH_MIN_TOOLS = 12
@@ -2287,6 +2312,7 @@ _TOOL_SEARCH_MIN_TOOLS = 12
 def inject_tool_search_deferral(
     tools: Any,
     *,
+    session_id: str | None = None,
     core_tools: frozenset[str] = _TOOL_SEARCH_CORE_TOOLS,
     search_type: str = _TOOL_SEARCH_DEFAULT_TYPE,
     search_name: str = _TOOL_SEARCH_DEFAULT_NAME,
@@ -2294,8 +2320,19 @@ def inject_tool_search_deferral(
     """Return a new ``tools`` list with non-core tools deferred + a search tool
     injected, or the original list unchanged when injection doesn't apply.
 
-    No-op when: not a list, fewer than ``_TOOL_SEARCH_MIN_TOOLS``, a tool_search
-    tool is already present (client already defers), or nothing would be deferred.
+    No-op when: not a list, fewer than ``_TOOL_SEARCH_MIN_TOOLS``, the client already
+    defers (a ``tool_search_tool_*`` tool, or a client-side ``ToolSearch`` function
+    tool — see ``_CLIENT_SIDE_TOOL_SEARCH_NAMES``), or nothing would be deferred.
+
+    ``session_id`` makes deferral **sticky**: once a session has had tools
+    deferred, the tool-count threshold stops applying to it. Without that, a
+    client whose surface shrinks mid-session (an MCP server disconnects, a
+    subagent turn ships fewer tools) drops below the threshold, the search tool
+    and every deferred definition vanish from ``tools``, and Anthropic 400s on the
+    ``tool_reference`` blocks the transcript still replays. The deferred
+    definitions are also remembered so
+    :func:`headroom.proxy.tool_search_recovery.reconcile_tool_references` can
+    restore any that later go missing.
 
     Invariants enforced (else Anthropic 400s): the search tool is never deferred;
     at least one tool stays non-deferred; a deferred tool never carries
@@ -2303,13 +2340,25 @@ def inject_tool_search_deferral(
     tool, it is moved to the last non-deferred real tool so the (smaller) tools
     prefix still caches.
     """
-    if not isinstance(tools, list) or len(tools) < _TOOL_SEARCH_MIN_TOOLS:
+    from headroom.proxy.tool_search_recovery import (
+        remember_deferred_tools,
+        session_has_deferred,
+    )
+
+    if not isinstance(tools, list):
+        return tools
+    if len(tools) < _TOOL_SEARCH_MIN_TOOLS and not session_has_deferred(session_id):
         return tools
     for tool in tools:
-        if isinstance(tool, dict) and str(tool.get("type", "")).startswith(
-            _TOOL_SEARCH_TOOL_TYPE_PREFIX
-        ):
+        if not isinstance(tool, dict):
+            continue
+        if str(tool.get("type", "")).startswith(_TOOL_SEARCH_TOOL_TYPE_PREFIX):
             return tools  # client already uses tool search — leave it alone
+        if (
+            not tool.get("type")
+            and str(tool.get("name", "")).lower() in _CLIENT_SIDE_TOOL_SEARCH_NAMES
+        ):
+            return tools  # client defers client-side — a second index would be blind
 
     search_tool = {"type": search_type, "name": search_name}
     out: list[Any] = [search_tool]
@@ -2322,9 +2371,9 @@ def inject_tool_search_deferral(
     # Clients disagree on casing for the same tool: Claude Code sends ``Bash`` /
     # ``ToolSearch`` where opencode sends ``bash``. Compare case-insensitively so
     # the exemption applies to both — an exact match silently deferred *every*
-    # tool for PascalCase clients, including their own tool-search tool.
+    # tool for PascalCase clients, including their own tool-search tool, and
+    # charged a search round-trip per edit in the routine edit/read/run loop.
     core_lower = {name.lower() for name in core_tools}
-
     for tool in tools:
         if (
             not isinstance(tool, dict)
@@ -2352,8 +2401,12 @@ def inject_tool_search_deferral(
         out.append(new_tool)
         deferred += 1
 
-    if deferred == 0:
+    if deferred == 0 and not session_has_deferred(session_id):
         return tools  # nothing to defer → don't perturb the cache prefix
+    # Sticky sessions keep the search tool declared even on a turn with nothing to
+    # defer: the transcript still carries ``server_tool_use`` blocks naming it, and
+    # a search tool that comes and goes orphans them. Stable beats absent for the
+    # tools cache prefix too.
     # Preserve a tools cache breakpoint: if we stripped cache_control off a
     # deferred tool and no resident tool carries one, move it to the last
     # resident real tool (never the search tool, to keep its shape canonical).
@@ -2361,6 +2414,9 @@ def inject_tool_search_deferral(
         last_resident_real["cache_control"] = (
             dict(dropped_marker) if dropped_marker else {"type": "ephemeral"}
         )
+    # Remember what we deferred so a later turn can restore any definition the
+    # client stops sending, and so deferral stays sticky for this session.
+    remember_deferred_tools(session_id, out)
     return out
 
 

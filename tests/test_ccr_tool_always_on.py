@@ -373,3 +373,251 @@ def test_ccrtoolinjector_session_has_done_ccr_kwarg():
     tools, was = injector.inject_tool_definition(None, session_has_done_ccr=True)
     assert was is True
     assert _has_ccr_tool(tools)
+
+
+# ─── Transcript-scan recovery (dangling tool_reference after /model switch) ──
+# Covers headroom/proxy/ccr_marker_policy.transcript_references_ccr_tool plus the
+# transcript_requires_tool wiring through apply_session_sticky_ccr_tool. Regression
+# guard for the 400 "Tool reference 'headroom_retrieve' not found in available tools".
+
+from headroom.proxy.helpers import (  # noqa: E402
+    transcript_references_ccr_tool,
+)
+
+
+def _anthropic_tool_reference_msg(name=CCR_TOOL_NAME):
+    return {"role": "user", "content": [{"type": "tool_reference", "name": name}]}
+
+
+def _anthropic_tool_use_msg(name=CCR_TOOL_NAME):
+    return {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "looking that up"},
+            {"type": "tool_use", "id": "toolu_1", "name": name, "input": {"hash": "abc"}},
+        ],
+    }
+
+
+def _tool_search_result_msg(name=CCR_TOOL_NAME):
+    """The server-side tool-search shape: references nested in a DICT ``content``."""
+    return {
+        "role": "assistant",
+        "content": [
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": "tool_search_tool_regex",
+                "input": {"pattern": "retrieve"},
+            },
+            {
+                "type": "tool_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "tool_search_tool_search_result",
+                    "tool_references": [{"type": "tool_reference", "tool_name": name}],
+                },
+            },
+        ],
+    }
+
+
+def _openai_tool_call_msg(name=CCR_TOOL_NAME):
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": name, "arguments": "{}"}}
+        ],
+    }
+
+
+# --- policy: transcript_references_ccr_tool ---------------------------------
+
+
+def test_transcript_ref_matches_anthropic_tool_reference():
+    assert transcript_references_ccr_tool([_anthropic_tool_reference_msg()]) is True
+
+
+def test_transcript_ref_matches_anthropic_tool_use():
+    assert transcript_references_ccr_tool([_anthropic_tool_use_msg()]) is True
+
+
+def test_transcript_ref_matches_nested_one_level():
+    """The mid-conversation tool_reference shape keys the tool as ``name``."""
+    msg = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_9",
+                "content": [{"type": "tool_reference", "name": CCR_TOOL_NAME}],
+            }
+        ],
+    }
+    assert transcript_references_ccr_tool([msg]) is True
+
+
+def test_transcript_ref_matches_tool_search_tool_result():
+    """The production shape: a tool-search result nests references in a DICT content.
+
+    ``inject_tool_search_deferral`` marks headroom_retrieve ``defer_loading`` when
+    HEADROOM_TOOL_SEARCH is on, so the model discovers it via tool search and the
+    transcript accumulates this block. Replaying it without the tool in ``tools``
+    is what produces the 400 this scan recovers from.
+    """
+    assert transcript_references_ccr_tool([_tool_search_result_msg()]) is True
+
+
+def test_transcript_ref_matches_custom_tool_search_tool_result():
+    """Client-side tool search returns tool_reference (``tool_name``) in a list content."""
+    msg = {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_9",
+                "content": [{"type": "tool_reference", "tool_name": CCR_TOOL_NAME}],
+            }
+        ],
+    }
+    assert transcript_references_ccr_tool([msg]) is True
+
+
+def test_transcript_ref_ignores_mcp_prefixed_name():
+    """Client-owned mcp__headroom__headroom_retrieve must NOT trigger injection."""
+    mcp_name = "mcp__headroom__headroom_retrieve"
+    messages = [
+        _anthropic_tool_reference_msg(name=mcp_name),
+        _anthropic_tool_use_msg(name=mcp_name),
+        # Same guard on the tool_name spelling and the nested search-result shape.
+        {"role": "user", "content": [{"type": "tool_reference", "tool_name": mcp_name}]},
+    ]
+    assert transcript_references_ccr_tool(messages) is False
+    assert transcript_references_ccr_tool([_tool_search_result_msg(mcp_name)]) is False
+
+
+def test_transcript_ref_tolerates_string_and_malformed_content():
+    messages = [
+        {"role": "user", "content": "plain string content"},
+        {"role": "assistant", "content": [None, "loose text", {"type": "text"}]},
+        "not-a-dict",
+        {"no_content_key": True},
+    ]
+    assert transcript_references_ccr_tool(messages) is False
+
+
+def test_transcript_ref_empty_and_none():
+    assert transcript_references_ccr_tool(None) is False
+    assert transcript_references_ccr_tool([]) is False
+
+
+def test_transcript_ref_matches_openai_tool_calls():
+    assert transcript_references_ccr_tool([_openai_tool_call_msg()], provider="openai") is True
+
+
+def test_transcript_ref_openai_ignores_mcp_prefixed_name():
+    msg = _openai_tool_call_msg(name="mcp__headroom__headroom_retrieve")
+    assert transcript_references_ccr_tool([msg], provider="openai") is False
+
+
+# --- integration: apply_session_sticky_ccr_tool transcript recovery ---------
+
+
+def test_transcript_recovery_injects_on_fresh_tracker(caplog):
+    """/model-switch shape: dangling ref, fresh tracker, no fresh markers → inject."""
+    import logging
+
+    with caplog.at_level(logging.INFO):
+        tools, injected = apply_session_sticky_ccr_tool(
+            provider="anthropic",
+            session_id="rotated-session-key",
+            request_id="rec-1",
+            existing_tools=[],
+            has_compressed_content_this_turn=False,
+            transcript_requires_tool=True,
+        )
+    assert injected is True
+    assert _has_ccr_tool(tools)
+    assert "inject_transcript_recovery" in caplog.text
+
+
+def test_transcript_recovery_records_sticky_state():
+    """After recovery injects, the next turn replays without needing the flag."""
+    session_id = "recovery-then-sticky"
+    _tools1, injected1 = apply_session_sticky_ccr_tool(
+        provider="anthropic",
+        session_id=session_id,
+        request_id="rec-a",
+        existing_tools=[],
+        has_compressed_content_this_turn=False,
+        transcript_requires_tool=True,
+    )
+    assert injected1 is True
+
+    # Subsequent turn: no dangling ref, no fresh markers — sticky replay covers it.
+    tools2, injected2 = apply_session_sticky_ccr_tool(
+        provider="anthropic",
+        session_id=session_id,
+        request_id="rec-b",
+        existing_tools=[],
+        has_compressed_content_this_turn=False,
+        transcript_requires_tool=False,
+    )
+    assert injected2 is True
+    assert _has_ccr_tool(tools2)
+
+
+def test_transcript_recovery_no_session_id_path():
+    tools, injected = apply_session_sticky_ccr_tool(
+        provider="anthropic",
+        session_id=None,
+        request_id="rec-ws",
+        existing_tools=[],
+        has_compressed_content_this_turn=False,
+        transcript_requires_tool=True,
+    )
+    assert injected is True
+    assert _has_ccr_tool(tools)
+
+
+def test_reference_free_request_unchanged():
+    """No dangling ref + fresh tracker + no markers → still no injection."""
+    tools, injected = apply_session_sticky_ccr_tool(
+        provider="anthropic",
+        session_id="fresh-no-ref",
+        request_id="rec-none",
+        existing_tools=[],
+        has_compressed_content_this_turn=False,
+        transcript_requires_tool=False,
+    )
+    assert injected is False
+    assert not _has_ccr_tool(tools)
+
+
+def test_transcript_recovery_skips_when_client_already_has_tool():
+    """Client already provides the tool — no dangling ref, so do not double up."""
+    client_tool = {"name": CCR_TOOL_NAME, "input_schema": {"type": "object"}}
+    tools, injected = apply_session_sticky_ccr_tool(
+        provider="anthropic",
+        session_id="client-owned",
+        request_id="rec-dup",
+        existing_tools=[client_tool],
+        has_compressed_content_this_turn=False,
+        transcript_requires_tool=True,
+    )
+    assert injected is False
+    assert len(tools) == 1
+
+
+def test_transcript_recovery_openai_chat_shape():
+    tools, injected = apply_session_sticky_ccr_tool(
+        provider="openai",
+        session_id="openai-rotated",
+        request_id="rec-oai",
+        existing_tools=[],
+        has_compressed_content_this_turn=False,
+        transcript_requires_tool=True,
+    )
+    assert injected is True
+    assert _has_ccr_tool(tools)

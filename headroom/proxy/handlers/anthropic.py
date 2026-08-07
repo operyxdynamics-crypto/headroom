@@ -1876,6 +1876,7 @@ class AnthropicHandlerMixin:
                     from headroom.proxy.helpers import (
                         apply_session_sticky_ccr_tool,
                         has_new_ccr_markers,
+                        transcript_references_ccr_tool,
                     )
 
                     # #1850: markers replayed from the previously-forwarded
@@ -1888,12 +1889,17 @@ class AnthropicHandlerMixin:
                         previous_forwarded_messages=prefix_tracker.get_last_forwarded_messages(),
                         provider="anthropic",
                     )
+                    transcript_requires_tool = transcript_references_ccr_tool(
+                        optimized_messages,
+                        provider="anthropic",
+                    )
                     tools, ccr_tool_injected = apply_session_sticky_ccr_tool(
                         provider="anthropic",
                         session_id=session_id,
                         request_id=request_id,
                         existing_tools=tools,
                         has_compressed_content_this_turn=has_new_compressed_content,
+                        transcript_requires_tool=transcript_requires_tool,
                     )
                     if ccr_tool_injected:
                         logger.debug(
@@ -2429,7 +2435,7 @@ class AnthropicHandlerMixin:
                 from headroom.proxy.helpers import inject_tool_search_deferral
 
                 _ts_before = body.get("tools")
-                _ts_after = inject_tool_search_deferral(_ts_before)
+                _ts_after = inject_tool_search_deferral(_ts_before, session_id=session_id)
                 if _ts_after is not _ts_before:
                     _ts_deferred = [
                         t for t in _ts_after if isinstance(t, dict) and t.get("defer_loading")
@@ -2523,6 +2529,37 @@ class AnthropicHandlerMixin:
                     tags["turn_hook_tools_saved_tokens"] = (
                         int(tags.get("turn_hook_tools_saved_tokens", 0) or 0) + _th_saved
                     )
+
+            # Dangling tool_reference recovery. Every name the transcript
+            # references must still have a definition in `tools` or Anthropic 400s
+            # ("Tool reference 'X' not found in available tools"). Tools leave the
+            # array for reasons outside this proxy — an MCP server disconnects, the
+            # client trims its surface for a subagent turn — while the transcript
+            # keeps replaying the reference, so reconcile the two once the outbound
+            # tools and messages are final (post turn hooks). Best-effort: a bug
+            # here must never block forwarding.
+            try:
+                from headroom.proxy.tool_search_recovery import reconcile_tool_references
+
+                _recon = reconcile_tool_references(
+                    optimized_messages, body.get("tools"), session_id=session_id
+                )
+                if _recon.changed:
+                    if _recon.tools is not body.get("tools"):
+                        tools = _recon.tools
+                        body["tools"] = tools
+                    if _recon.messages is not optimized_messages:
+                        optimized_messages = _recon.messages
+                        body["messages"] = optimized_messages
+                    body_mutation_tracker.mark_mutated("tool_reference_recovery")
+                    logger.info(
+                        "[%s] tool_reference recovery: re-injected=%s sanitized=%s",
+                        request_id,
+                        _recon.reinjected,
+                        _recon.sanitized,
+                    )
+            except Exception:
+                logger.debug("tool_reference recovery skipped", exc_info=True)
 
             # Consistency: report tok_before/tok_after with ONE tokenizer. The pipeline
             # and the handler use different token estimators, and cache-mode branches

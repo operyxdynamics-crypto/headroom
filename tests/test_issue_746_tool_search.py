@@ -266,30 +266,52 @@ def test_non_dict_and_typed_tools_stay_resident() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _claude_code_tools() -> list[dict]:
-    """Claude Code's surface: PascalCase built-ins, its ToolSearch, MCP tools."""
-    names = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "ToolSearch"] + [
-        f"mcp__srv__t{i}" for i in range(12)
-    ]
+def _claude_code_tools(*, with_tool_search: bool = False) -> list[dict]:
+    """Claude Code's surface: PascalCase built-ins + MCP tools.
+
+    ``with_tool_search`` adds the client's own ``ToolSearch``, which signals that
+    the client defers client-side and turns injection into a no-op — so the tests
+    that exercise deferral itself leave it out.
+    """
+    names = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "Task", "WebFetch"]
+    if with_tool_search:
+        names.append("ToolSearch")
+    names += [f"mcp__srv__t{i}" for i in range(12)]
     return [{"name": n, "description": n, "input_schema": {}} for n in names]
 
 
 def test_core_tools_match_case_insensitively() -> None:
-    # Without a case-insensitive match, routine edit/read/run loops each pay a
-    # search round-trip — the exact thing _TOOL_SEARCH_CORE_TOOLS exists to avoid.
+    # `core_tools` is spelled snake_case (opencode); Claude-Code-shaped harnesses
+    # name the same tools Read/Edit/Bash. Without a case-insensitive match, routine
+    # edit/read/run loops each pay a search round-trip — the exact thing
+    # _TOOL_SEARCH_CORE_TOOLS exists to avoid.
     out = inject_tool_search_deferral(_claude_code_tools())
     by_name = {t.get("name"): t for t in out if "name" in t}
-    for name in ("Bash", "Read", "Write", "Edit", "Glob", "Grep"):
+    for name in ("Bash", "Read", "Write", "Edit", "Glob", "Grep", "Task", "WebFetch"):
         assert by_name[name].get("defer_loading") is None, name
     # MCP tools are still deferred — the token saving is preserved.
     assert by_name["mcp__srv__t0"].get("defer_loading") is True
 
 
+def test_noop_when_client_defers_client_side_via_toolsearch() -> None:
+    # Claude Code with ENABLE_TOOL_SEARCH keeps the deferred schemas in its own
+    # process and ships a plain `ToolSearch` function tool. Those schemas never
+    # reach the request body, so a server-side search index would be blind to
+    # exactly the tools the model hunts for — an empty result the model reads as
+    # "that MCP server is down".
+    tools = _claude_code_tools(with_tool_search=True)
+    assert inject_tool_search_deferral(tools) is tools
+    # sticky sessions must not override the guard either
+    assert inject_tool_search_deferral(tools, session_id="s-cc") is tools
+
+
 def test_client_tool_search_tool_is_never_deferred() -> None:
     # ToolSearch is the client's own schema fetcher for tools that never appear
     # in the request body (TaskCreate, WebFetch, …). Deferring it hides the only
-    # tool that can load them, so they become permanently unreachable.
-    out = inject_tool_search_deferral(_claude_code_tools())
+    # tool that can load them, so they become permanently unreachable. It is both
+    # a core (never-deferred) name and a client-side-deferral signal; assert the
+    # tool survives however the guards happen to fire.
+    out = inject_tool_search_deferral(_claude_code_tools(with_tool_search=True))
     by_name = {t.get("name"): t for t in out if "name" in t}
     assert by_name["ToolSearch"].get("defer_loading") is None
 
