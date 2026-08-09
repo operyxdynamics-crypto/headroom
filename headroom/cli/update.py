@@ -351,7 +351,7 @@ def detect_install_method(extras: str | None = None) -> InstallMethod:
                 "reinstall with `pip install -U --force-reinstall .`."
             ),
         )
-    if _in_docker():
+    if _in_docker() and not _in_virtualenv():
         return InstallMethod(
             kind="docker",
             can_self_update=False,
