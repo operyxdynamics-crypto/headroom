@@ -2506,6 +2506,31 @@ class AnthropicHandlerMixin:
                     _ts_stripped,
                 )
 
+            # CCR retrieve history repair (#2814). Symmetric with the tool-search
+            # repair above and run for the same reason: a replayed transcript can
+            # carry a `headroom_retrieve` tool_use whose tool the current request
+            # does not declare (a passthrough Stop-hook / `/compact` side-request),
+            # which Anthropic 400s on. Runs AFTER CCR tool injection so the main
+            # loop -- where the tool IS injected -- neutralizes nothing and the
+            # prefix is untouched. Unconditional so transcripts poisoned before
+            # this fix still recover.
+            from headroom.proxy.helpers import strip_unsupported_ccr_retrieve_blocks
+
+            _ccr_repaired, _ccr_neutralized = strip_unsupported_ccr_retrieve_blocks(
+                body.get("messages"), body.get("tools")
+            )
+            if _ccr_neutralized:
+                body["messages"] = _ccr_repaired
+                optimized_messages = _ccr_repaired
+                body_mutation_tracker.mark_mutated("ccr_retrieve_history_repair")
+                transforms_applied.append(f"router:ccr_retrieve_repair:{_ccr_neutralized}blocks")
+                logger.info(
+                    "[%s] CCR: neutralized %d headroom_retrieve history block(s) "
+                    "(tools array does not declare the tool this turn)",
+                    request_id,
+                    _ccr_neutralized,
+                )
+
             # Turn hooks (opt-in extensions): a registered hook may inspect or
             # rewrite the outbound tools/messages before we send upstream — the
             # extensible counterpart to the built-in deferral above. A single
