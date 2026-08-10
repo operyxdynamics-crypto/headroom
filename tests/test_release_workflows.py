@@ -638,7 +638,7 @@ def test_publish_npm_regenerates_openclaw_dist_metadata_after_version_and_depend
     content = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 
     start = content.index("name: Publish ${{ env.NPM_OPENCLAW_PACKAGE }} to npmjs.org")
-    end = content.index("continue-on-error: true", start)
+    end = content.index("name: npm publish notice", start)
     block = content[start:end]
 
     version = block.index('npm version "$version"')
