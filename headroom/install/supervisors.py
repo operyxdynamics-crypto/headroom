@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import getpass
 import os
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
+from xml.sax.saxutils import escape as _xml_escape
 
 import click
 
@@ -242,6 +246,97 @@ def _linux_task_spec(manifest: DeploymentManifest, ensure_script: Path) -> tuple
     return None, content
 
 
+def _windows_current_user() -> str:
+    """Best-effort ``DOMAIN\\USER`` for the S4U task principal."""
+
+    user = os.environ.get("USERNAME") or getpass.getuser()
+    domain = os.environ.get("USERDOMAIN")
+    return f"{domain}\\{user}" if domain else user
+
+
+def _windows_task_xml(command: str, *, trigger_xml: str, scope: str) -> str:
+    """Render Task Scheduler XML that runs ``command`` without a visible window.
+
+    User-scope tasks use an S4U principal ("run whether user is logged on or
+    not", no stored password) so each run happens in a non-interactive session
+    and never draws a console window (issue #2453). System-scope tasks keep the
+    LocalSystem service account, which already has no desktop.
+    """
+
+    if scope == "system":
+        principal = (
+            "    <UserId>S-1-5-18</UserId>\n"
+            "    <LogonType>ServiceAccount</LogonType>\n"
+            "    <RunLevel>HighestAvailable</RunLevel>"
+        )
+    else:
+        principal = (
+            f"    <UserId>{_xml_escape(_windows_current_user())}</UserId>\n"
+            "    <LogonType>S4U</LogonType>\n"
+            "    <RunLevel>LeastPrivilege</RunLevel>"
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" '
+        'xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <Triggers>\n"
+        f"{trigger_xml}\n"
+        "  </Triggers>\n"
+        '  <Principals>\n    <Principal id="Author">\n'
+        f"{principal}\n"
+        "    </Principal>\n  </Principals>\n"
+        "  <Settings>\n"
+        "    <Hidden>true</Hidden>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        "  </Settings>\n"
+        '  <Actions Context="Author">\n'
+        f"    <Exec>\n      <Command>{_xml_escape(command)}</Command>\n    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+    )
+
+
+def _windows_boot_trigger() -> str:
+    return "    <BootTrigger>\n      <Enabled>true</Enabled>\n    </BootTrigger>"
+
+
+def _windows_health_trigger() -> str:
+    start = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+    return (
+        "    <TimeTrigger>\n"
+        f"      <StartBoundary>{start}</StartBoundary>\n"
+        "      <Enabled>true</Enabled>\n"
+        "      <Repetition>\n"
+        "        <Interval>PT5M</Interval>\n"
+        "        <StopAtDurationEnd>false</StopAtDurationEnd>\n"
+        "      </Repetition>\n"
+        "    </TimeTrigger>"
+    )
+
+
+def _register_windows_task(name: str, xml: str) -> None:
+    """Register ``xml`` as scheduled task ``name`` via ``schtasks /XML``."""
+
+    # schtasks reads the XML from a file; UTF-16 matches the declared encoding.
+    tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".xml", encoding="utf-16", delete=False)
+    try:
+        tmp.write(xml)
+        tmp.close()
+        subprocess.run(
+            ["schtasks", "/Create", "/TN", name, "/XML", tmp.name, "/F"],
+            check=True,
+        )
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+
+
 def install_supervisor(manifest: DeploymentManifest) -> list[ArtifactRecord]:
     """Install service/task artifacts for the deployment."""
 
@@ -323,57 +418,36 @@ def install_supervisor(manifest: DeploymentManifest) -> list[ArtifactRecord]:
         records.append(ArtifactRecord(kind="plist", path=str(plist_path)))
         return records
 
-    if _is_windows() and manifest.supervisor_kind == SupervisorKind.SERVICE.value:
-        # sc.exe's binPath= value embeds its own quotes (cmd.exe /c "<path>").
-        # Passing this as an argv list lets subprocess.list2cmdline re-quote the
-        # token and sc.exe mis-tokenizes it (issue #1654), so build the exact
-        # command line ourselves and hand subprocess a string.
-        run_cmd = windows_run_cmd_path(manifest.profile)
-        create_cmd = (
-            f"sc.exe create {manifest.service_name} "
-            f'binPath= "cmd.exe /c \\"{run_cmd}\\"" start= auto'
-        )
-        subprocess.run(create_cmd, check=True)
-        subprocess.run(
-            ["sc.exe", "failure", manifest.service_name, "reset= 0", "actions= restart/5000"],
-            check=True,
-        )
-        records.append(ArtifactRecord(kind="windows-service", path=manifest.service_name))
-        return records
-
-    if _is_windows() and manifest.supervisor_kind == SupervisorKind.TASK.value:
+    if _is_windows() and manifest.supervisor_kind in (
+        SupervisorKind.SERVICE.value,
+        SupervisorKind.TASK.value,
+    ):
+        # A plain console process (cmd.exe /c run-headroom.cmd) cannot speak the
+        # SCM protocol, so registering it with `sc.exe create` always failed at
+        # start with 1053 (issue #1866). Both SERVICE and TASK are backed by
+        # scheduled tasks instead. SERVICE launches the foreground proxy
+        # (run-headroom) at boot so it stays always-on; TASK re-ensures the proxy
+        # on boot. Both add a 5-minute health task as a watchdog. All tasks are
+        # registered from S4U/hidden XML so they never flash a console (#2453).
+        if manifest.supervisor_kind == SupervisorKind.SERVICE.value:
+            startup_cmd = str(windows_run_cmd_path(manifest.profile))
+        else:
+            startup_cmd = str(windows_ensure_cmd_path(manifest.profile))
+        health_cmd = str(windows_ensure_cmd_path(manifest.profile))
         startup_name = f"{manifest.service_name}-startup"
         health_name = f"{manifest.service_name}-health"
-        startup_cmd = str(windows_ensure_cmd_path(manifest.profile))
-        user_args = ["/RU", "SYSTEM"] if manifest.scope == "system" else []
-        start_schedule = [
-            "schtasks",
-            "/Create",
-            "/TN",
+        _register_windows_task(
             startup_name,
-            "/TR",
-            startup_cmd,
-            "/SC",
-            "ONSTART",
-            "/F",
-            *user_args,
-        ]
-        health_schedule = [
-            "schtasks",
-            "/Create",
-            "/TN",
+            _windows_task_xml(
+                startup_cmd, trigger_xml=_windows_boot_trigger(), scope=manifest.scope
+            ),
+        )
+        _register_windows_task(
             health_name,
-            "/TR",
-            startup_cmd,
-            "/SC",
-            "MINUTE",
-            "/MO",
-            "5",
-            "/F",
-            *user_args,
-        ]
-        subprocess.run(start_schedule, check=True)
-        subprocess.run(health_schedule, check=True)
+            _windows_task_xml(
+                health_cmd, trigger_xml=_windows_health_trigger(), scope=manifest.scope
+            ),
+        )
         records.extend(
             [
                 ArtifactRecord(kind="windows-task", path=startup_name),
@@ -427,8 +501,15 @@ def start_supervisor(manifest: DeploymentManifest) -> None:
         plist_path = plist_dir / f"{label}.plist"
         _bootstrap_with_retry(domain, plist_path, action="start")
         return
-    if _is_windows() and manifest.supervisor_kind == SupervisorKind.SERVICE.value:
-        subprocess.run(["sc.exe", "start", manifest.service_name], check=True)
+    if _is_windows():
+        # Both SERVICE and TASK are task-backed on Windows (#1866). Re-enable the
+        # health watchdog (stop disables it, see stop_supervisor) before running
+        # the startup task to (re)launch the proxy now.
+        subprocess.run(
+            ["schtasks", "/Change", "/TN", f"{manifest.service_name}-health", "/ENABLE"],
+            check=True,
+        )
+        subprocess.run(["schtasks", "/Run", "/TN", f"{manifest.service_name}-startup"], check=True)
 
 
 def stop_supervisor(manifest: DeploymentManifest) -> None:
@@ -464,8 +545,20 @@ def stop_supervisor(manifest: DeploymentManifest) -> None:
                 f"launchctl bootout failed for {domain}/{label}: {detail or 'unknown error'}"
             )
         return
-    if _is_windows() and manifest.supervisor_kind == SupervisorKind.SERVICE.value:
-        subprocess.run(["sc.exe", "stop", manifest.service_name], check=True)
+    if _is_windows():
+        # Task-backed on Windows (#1866). Order matters so `stop` is durable:
+        #   1. DISABLE the health watchdog — no future 5-minute triggers.
+        #   2. End any *already running* health task — /Change only blocks future
+        #      triggers, so an in-flight `ensure` could otherwise re-enable health
+        #      and restart the proxy after we stop it (best effort: usually not
+        #      running).
+        #   3. End the startup task LAST, so a proxy a racing `ensure` just
+        #      started is still torn down.
+        # start/restart re-enable health (see start_supervisor).
+        health = f"{manifest.service_name}-health"
+        subprocess.run(["schtasks", "/Change", "/TN", health, "/DISABLE"], check=True)
+        subprocess.run(["schtasks", "/End", "/TN", health], check=False)
+        subprocess.run(["schtasks", "/End", "/TN", f"{manifest.service_name}-startup"], check=True)
 
 
 def remove_supervisor(manifest: DeploymentManifest) -> None:
@@ -539,18 +632,11 @@ def remove_supervisor(manifest: DeploymentManifest) -> None:
         return
 
     if _is_windows():
-        if manifest.supervisor_kind == SupervisorKind.SERVICE.value:
-            run(
-                ["sc.exe", "stop", manifest.service_name],
-                capture_output=True,
-                text=True,
-            )
-            run(
-                ["sc.exe", "delete", manifest.service_name],
-                capture_output=True,
-                text=True,
-            )
-            return
+        # Both SERVICE and TASK are task-backed on Windows (#1866). Best-effort
+        # delete a legacy `sc.exe`-created service too, in case this profile was
+        # applied by an older build.
+        run(["sc.exe", "stop", manifest.service_name], capture_output=True, text=True)
+        run(["sc.exe", "delete", manifest.service_name], capture_output=True, text=True)
         run(
             ["schtasks", "/Delete", "/TN", f"{manifest.service_name}-startup", "/F"],
             capture_output=True,
