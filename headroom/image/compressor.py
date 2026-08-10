@@ -173,17 +173,15 @@ class ImageCompressor:
         return self._router
 
     def _get_onnx_router(self) -> Any:
-        """Lazy-load and cache the ONNX technique router.
+        """Return the process-wide shared ONNX technique router.
 
         Building an ``OnnxTechniqueRouter`` loads native ``ort.InferenceSession``
-        models; creating one per ``compress()`` call leaked native memory and
-        grew RSS unboundedly under image traffic (#2513). Cache one per instance.
+        models. The registry instance is also preloaded during proxy startup, so
+        requests reuse the warm sessions instead of maintaining a second cache.
         """
-        if self._onnx_router is None:
-            from .onnx_router import OnnxTechniqueRouter
+        from headroom.models.ml_models import MLModelRegistry
 
-            self._onnx_router = OnnxTechniqueRouter(use_siglip=self.use_siglip)
-        return self._onnx_router
+        return MLModelRegistry.get_onnx_technique_router(use_siglip=self.use_siglip)
 
     def close(self, unload_models: bool = True) -> None:
         """Release any router-held model state.
