@@ -71,6 +71,7 @@ def test_readyz_excludes_kompress_from_aggregate_readiness(monkeypatch):
         "ready": False,
         "status": "unhealthy",
         "backend": None,
+        "detail": "model not cached",
     }
 
 
@@ -86,6 +87,7 @@ def test_readyz_promotes_deferred_kompress_after_runtime_load(monkeypatch):
         "ready": True,
         "status": "healthy",
         "backend": "onnx",
+        "detail": "loaded",
     }
     # The promotion must also clear the startup marker, otherwise the slot
     # serializes as loaded-but-deferred in /debug/warmup.
@@ -111,6 +113,7 @@ def test_readyz_promotes_kompress_from_module_cache(monkeypatch, attached):
         "ready": True,
         "status": "healthy",
         "backend": "onnx",
+        "detail": "loaded",
     }
     assert proxy.warmup.kompress.handle is model
     if compressor is not None:
@@ -143,6 +146,7 @@ def test_readyz_keeps_pending_kompress_unloaded(monkeypatch):
         "ready": False,
         "status": "unhealthy",
         "backend": None,
+        "detail": "not installed",
     }
     assert compressor.calls == ["is_ready"]
 
@@ -182,6 +186,7 @@ def test_readyz_disabled_kompress_skips_inspection(monkeypatch):
         "ready": True,
         "status": "disabled",
         "backend": None,
+        "detail": "not installed",
     }
     assert compressor.calls == []
 
@@ -203,6 +208,7 @@ def test_readyz_per_provider_kompress_override_reenables_health(monkeypatch):
         "ready": True,
         "status": "healthy",
         "backend": "onnx",
+        "detail": "loaded",
     }
     assert compressor.calls == ["is_ready", "ready_backend"]
 
@@ -224,6 +230,7 @@ def test_readyz_never_calls_lazy_kompress_getters(monkeypatch):
         "ready": False,
         "status": "unhealthy",
         "backend": None,
+        "detail": "not installed",
     }
 
 
@@ -234,37 +241,73 @@ def test_readyz_never_calls_lazy_kompress_getters(monkeypatch):
             "null",
             None,
             False,
-            {"enabled": True, "ready": False, "status": "unhealthy", "backend": None},
+            {
+                "enabled": True,
+                "ready": False,
+                "status": "unhealthy",
+                "backend": None,
+                "detail": "not installed",
+            },
         ),
         (
             "null",
             _ReadyCompressor(),
             False,
-            {"enabled": True, "ready": True, "status": "healthy", "backend": "onnx"},
+            {
+                "enabled": True,
+                "ready": True,
+                "status": "healthy",
+                "backend": "onnx",
+                "detail": "loaded",
+            },
         ),
         (
             "null",
             _ReadyCompressor(backend="remote"),
             False,
-            {"enabled": True, "ready": True, "status": "healthy", "backend": "remote"},
+            {
+                "enabled": True,
+                "ready": True,
+                "status": "healthy",
+                "backend": "remote",
+                "detail": "loaded",
+            },
         ),
         (
             "error",
             _ReadyCompressor(),
             False,
-            {"enabled": True, "ready": True, "status": "healthy", "backend": "onnx"},
+            {
+                "enabled": True,
+                "ready": True,
+                "status": "healthy",
+                "backend": "onnx",
+                "detail": "loaded",
+            },
         ),
         (
             "loaded",
             _ReadyCompressor(),
             False,
-            {"enabled": True, "ready": True, "status": "healthy", "backend": "existing"},
+            {
+                "enabled": True,
+                "ready": True,
+                "status": "healthy",
+                "backend": "existing",
+                "detail": "loaded",
+            },
         ),
         (
             "null",
             _ReadyCompressor(),
             True,
-            {"enabled": False, "ready": True, "status": "disabled", "backend": None},
+            {
+                "enabled": False,
+                "ready": True,
+                "status": "disabled",
+                "backend": None,
+                "detail": "not installed",
+            },
         ),
     ],
 )
@@ -280,3 +323,33 @@ def test_readyz_kompress_state_matrix(monkeypatch, slot_status, compressor, disa
     payload = TestClient(app).get("/readyz").json()["checks"]["kompress"]
 
     assert payload == expected
+
+
+# /health and /readyz are auth-exempt, so nothing they serialize may carry raw
+# exception text: loader failures embed absolute paths, model ids and URLs.
+_SENTINEL_DETAIL = "/opt/secret-path/model.onnx token=SENTINEL-LEAK-9f3a"
+
+
+@pytest.mark.parametrize("endpoint", ["/health", "/readyz"])
+def test_public_health_does_not_leak_warm_failure_text(monkeypatch, endpoint):
+    app, proxy = _health_app(monkeypatch)
+    # What the background warm thread would have written pre-#2799 review.
+    proxy.warmup.kompress.info["detail"] = f"warm failed: {_SENTINEL_DETAIL}"
+
+    response = TestClient(app).get(endpoint)
+
+    assert response.json()["checks"]["kompress"]["detail"] == "unavailable"
+    assert "SENTINEL-LEAK-9f3a" not in response.text
+    assert "secret-path" not in response.text
+
+
+@pytest.mark.parametrize("endpoint", ["/health", "/readyz"])
+def test_public_health_does_not_leak_slot_error_text(monkeypatch, endpoint):
+    app, proxy = _health_app(monkeypatch)
+    proxy.warmup.kompress.mark_error(f"native load failed: {_SENTINEL_DETAIL}")
+
+    response = TestClient(app).get(endpoint)
+
+    assert response.json()["checks"]["kompress"]["detail"] == "unavailable"
+    assert "SENTINEL-LEAK-9f3a" not in response.text
+    assert "secret-path" not in response.text
