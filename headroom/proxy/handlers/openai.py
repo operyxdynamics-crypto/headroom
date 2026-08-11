@@ -13,10 +13,15 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 import uuid
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, unquote, urlparse
 
 from headroom.proxy.helpers import (
     COMPRESSION_TIMEOUT_SECONDS,
@@ -24,6 +29,7 @@ from headroom.proxy.helpers import (
     extract_tags,
     jitter_delay_ms,
 )
+from headroom.proxy.loopback_guard import is_loopback_host
 from headroom.proxy.stage_timer import StageTimer, emit_stage_timings_log
 from headroom.proxy.ws_session_registry import (
     TerminationCause,
@@ -37,14 +43,336 @@ if TYPE_CHECKING:
 
 import httpx
 
-from headroom.copilot_auth import apply_copilot_api_auth, build_copilot_upstream_url
+from headroom.agent_savings import proxy_pipeline_kwargs
+from headroom.copilot_auth import (
+    apply_copilot_api_auth,
+    build_copilot_upstream_url,
+    is_copilot_api_url,
+)
 from headroom.pipeline import PipelineStage, summarize_routing_markers
-from headroom.proxy.auth_mode import classify_auth_mode, classify_client
+from headroom.providers.copilot import model_prefers_responses_api
+from headroom.proxy.auth_mode import (
+    classify_auth_mode,
+    classify_client,
+    should_stamp_codex_client,
+)
 from headroom.proxy.compression_decision import CompressionDecision
-from headroom.proxy.cost import _summarize_transforms
+from headroom.proxy.cost import _summarize_transforms, header_safe_transforms
+from headroom.proxy.handlers._debug_dump import _debug_dump_mode, _redact_debug_value
 from headroom.proxy.outcome import RequestOutcome
+from headroom.proxy.project_context import classify_project, set_current_project
 
 logger = logging.getLogger("headroom.proxy")
+
+_OPENAI_RESPONSES_UNIT_CACHE_MAX_ENTRIES = 10_000
+_OPENAI_RESPONSES_UNIT_CACHE_VERSION = "openai_responses_unit_v1"
+_OPENAI_RESPONSES_UNIT_PARALLELISM_ENV = "HEADROOM_TOOL_OUTPUT_COMPRESSION_PARALLELISM"
+_OPENAI_RESPONSES_UNIT_PARALLELISM_DEFAULT = 4
+_OPENAI_RESPONSES_UNIT_PARALLELISM_MAX = 16
+_OPENAI_RESPONSES_UNIT_CACHE_INIT_LOCK = threading.RLock()
+_OPENAI_RESPONSES_UNIT_EXECUTOR_LOCK = threading.RLock()
+_OPENAI_RESPONSES_UNIT_EXECUTOR: ThreadPoolExecutor | None = None
+_CODEX_WS_COMPRESSION_TIMEOUT_SECONDS = 5.0
+
+
+def _codex_ws_compression_timeout_seconds() -> float:
+    return min(COMPRESSION_TIMEOUT_SECONDS, _CODEX_WS_COMPRESSION_TIMEOUT_SECONDS)
+
+
+_WS_ALLOWED_ORIGINS_ENV = "HEADROOM_WS_ORIGINS"
+_CORS_ALLOWED_ORIGINS_ENV = "HEADROOM_CORS_ORIGINS"
+_CODEX_RESPONSES_LITE_HEADER = "x-openai-internal-codex-responses-lite"
+_OPENAI_CHAT_COMPLETIONS_PATH = "/chat/completions"
+_OPENAI_RESPONSES_PATH = "/responses"
+_OPENAI_ORIGINAL_PATH_HEADER = "x-headroom-original-path"
+_OPENAI_BASE_URL_HEADER = "x-headroom-base-url"
+_OPENCODE_ZEN_HOSTS = {"opencode.ai", "www.opencode.ai"}
+
+
+def _normalize_openai_max_tokens(body: dict[str, Any]) -> None:
+    """Rename the legacy ``max_tokens`` to ``max_completion_tokens`` in-place.
+
+    GPT-5 / o-series chat models reject ``max_tokens`` and require
+    ``max_completion_tokens``; gpt-4o/4.1 accept the latter too. So translating
+    is a safe, one-way shim for current OpenAI models that lets openai-compatible
+    clients (opencode, older SDKs) which still send ``max_tokens`` work unchanged.
+    No-op when there is no ``max_tokens``; keeps an already-set
+    ``max_completion_tokens`` and just drops the rejected legacy key.
+    """
+    if not isinstance(body, dict) or "max_tokens" not in body:
+        return
+    legacy = body.get("max_tokens")
+    if legacy is not None and body.get("max_completion_tokens") is None:
+        body["max_completion_tokens"] = legacy
+    body.pop("max_tokens", None)
+
+
+def _header_get(headers: dict[str, str], name: str) -> str | None:
+    """Case-insensitive header lookup for plain dicts."""
+    lowered = name.lower()
+    for key, value in headers.items():
+        if key.lower() == lowered:
+            return value
+    return None
+
+
+def _sanitize_forwarded_response_headers(
+    headers: httpx.Headers | dict[str, str],
+    *extra_names: str,
+) -> dict[str, str]:
+    cleaned = dict(headers)
+    for name in ("content-encoding", "content-length", "server", *extra_names):
+        cleaned.pop(name, None)
+    return cleaned
+
+
+def _custom_base_passthrough_telemetry(method: str, path: str, base_url: str) -> tuple[str, str]:
+    """Return passthrough telemetry metadata for narrow custom-base exceptions."""
+    # OpenCode Zen sends provider-prefixed OpenAI-compatible traffic through
+    # custom-base routing. Keep this exact to avoid labeling arbitrary
+    # custom-base tool traffic as LLM provider telemetry.
+    if method.upper() != "POST":
+        return "", ""
+    try:
+        host = (urlparse(base_url.strip()).hostname or "").lower()
+    except ValueError:
+        return "", ""
+    if host not in _OPENCODE_ZEN_HOSTS:
+        return "", ""
+    normalized_path = path[1:] if path.startswith("/") else path
+    if normalized_path == "zen/v1/chat/completions":
+        return "chat/completions", "zen"
+    return "", ""
+
+
+def _resolve_openai_handler_path(
+    request_headers: dict[str, str],
+    *,
+    handler_path: str,
+) -> str:
+    raw_path = _header_get(request_headers, _OPENAI_ORIGINAL_PATH_HEADER)
+    upstream_path = raw_path.strip() if raw_path is not None else None
+
+    default_path = f"/v1{handler_path}"
+    if upstream_path is None:
+        return default_path
+
+    if not upstream_path.startswith("/") or upstream_path.startswith("//"):
+        return default_path
+
+    parsed = urlparse(upstream_path)
+    if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+        return default_path
+
+    if not parsed.path.endswith(handler_path):
+        return f"/v1{handler_path}"
+
+    return parsed.path
+
+
+def _resolve_openai_upstream_base(request_headers: dict[str, str]) -> str | None:
+    raw_base_url = _header_get(request_headers, _OPENAI_BASE_URL_HEADER)
+    if raw_base_url is None:
+        return None
+
+    normalized = _normalize_origin(raw_base_url)
+    if normalized is None:
+        return None
+    if urlparse(normalized).scheme not in {"http", "https"}:
+        return None
+    return normalized
+
+
+def _resolve_openai_chat_handler_path(base_url: str, model: str | None) -> str:
+    """Return the upstream path suffix for an OpenAI chat-completions request."""
+
+    if is_copilot_api_url(base_url) and model_prefers_responses_api(model):
+        return _OPENAI_RESPONSES_PATH
+    return _OPENAI_CHAT_COMPLETIONS_PATH
+
+
+def _append_request_query(url: str, query: str) -> str:
+    if not query:
+        return url
+    separator = "&" if "?" in url else "?"
+    return f"{url}{separator}{query}"
+
+
+def _normalize_origin(origin: str) -> str | None:
+    parsed = urlparse(origin.strip())
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    scheme = parsed.scheme.lower()
+    hostname = parsed.hostname.lower()
+    if scheme not in {"http", "https", "ws", "wss"}:
+        return None
+    port = parsed.port
+    default_port = (scheme in {"http", "ws"} and port == 80) or (
+        scheme in {"https", "wss"} and port == 443
+    )
+    port_part = "" if port is None or default_port else f":{port}"
+    return f"{scheme}://{hostname}{port_part}"
+
+
+def _allowed_ws_origins_from_env() -> list[str] | None:
+    raw = os.environ.get(_WS_ALLOWED_ORIGINS_ENV)
+    if raw is None or not raw.strip():
+        raw = os.environ.get(_CORS_ALLOWED_ORIGINS_ENV)
+    if raw is None or not raw.strip():
+        return None
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+def _is_loopback_ws_origin(origin: str) -> bool:
+    parsed = urlparse(origin.strip())
+    if parsed.scheme.lower() not in {"http", "https", "ws", "wss"}:
+        return False
+    if parsed.hostname is None:
+        return False
+    return is_loopback_host(parsed.hostname)
+
+
+def _is_allowed_websocket_origin(headers: dict[str, str]) -> bool:
+    """Return True when the WebSocket Origin matches the configured policy.
+
+    Native clients commonly omit Origin, so absence is allowed. When Origin is
+    present, default to loopback-only and allow explicit configured origins via
+    HEADROOM_WS_ORIGINS or HEADROOM_CORS_ORIGINS.
+    """
+    origin = _header_get(headers, "origin")
+    if not origin:
+        return True
+
+    allowed_origins = _allowed_ws_origins_from_env()
+    if allowed_origins is None:
+        return _is_loopback_ws_origin(origin)
+    if "*" in allowed_origins:
+        return True
+
+    normalized_origin = _normalize_origin(origin)
+    if normalized_origin is None:
+        return False
+
+    normalized_allowed = {
+        normalized
+        for allowed in allowed_origins
+        for normalized in (_normalize_origin(allowed),)
+        if normalized is not None
+    }
+    return normalized_origin in normalized_allowed
+
+
+def _usage_int(value: Any) -> int:
+    try:
+        return max(int(value), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _passthrough_usage_from_json(payload: Any) -> dict[str, int]:
+    """Normalize usage from pass-through provider response shapes."""
+    if not isinstance(payload, dict):
+        return {}
+
+    usage_meta = payload.get("usageMetadata")
+    if isinstance(usage_meta, dict):
+        return {
+            "input_tokens": _usage_int(usage_meta.get("promptTokenCount")),
+            "output_tokens": _usage_int(usage_meta.get("candidatesTokenCount")),
+            "cache_read_input_tokens": _usage_int(usage_meta.get("cachedContentTokenCount")),
+        }
+
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        input_tokens = usage.get("input_tokens")
+        if input_tokens is None:
+            input_tokens = usage.get("prompt_tokens")
+        output_tokens = usage.get("output_tokens")
+        if output_tokens is None:
+            output_tokens = usage.get("completion_tokens")
+        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+        cache_read = details.get("cached_tokens") if isinstance(details, dict) else None
+        return {
+            "input_tokens": _usage_int(input_tokens),
+            "output_tokens": _usage_int(output_tokens),
+            "cache_read_input_tokens": _usage_int(usage.get("cache_read_input_tokens", cache_read)),
+            "cache_creation_input_tokens": _usage_int(usage.get("cache_creation_input_tokens")),
+        }
+
+    return {}
+
+
+def _passthrough_model_from_path(path: str, endpoint_name: str) -> str:
+    marker = "/models/"
+    if marker in path:
+        model_part = path.split(marker, 1)[1].split("/", 1)[0]
+        model = model_part.split(":", 1)[0]
+        if model:
+            return model
+    return f"passthrough:{endpoint_name}"
+
+
+def _openai_responses_unit_parallelism() -> int:
+    raw = os.getenv(_OPENAI_RESPONSES_UNIT_PARALLELISM_ENV)
+    if raw is None or raw.strip() == "":
+        return _OPENAI_RESPONSES_UNIT_PARALLELISM_DEFAULT
+    try:
+        requested = int(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid %s=%r; using default %d",
+            _OPENAI_RESPONSES_UNIT_PARALLELISM_ENV,
+            raw,
+            _OPENAI_RESPONSES_UNIT_PARALLELISM_DEFAULT,
+        )
+        return _OPENAI_RESPONSES_UNIT_PARALLELISM_DEFAULT
+    return max(1, min(_OPENAI_RESPONSES_UNIT_PARALLELISM_MAX, requested))
+
+
+def _openai_responses_unit_executor() -> ThreadPoolExecutor:
+    global _OPENAI_RESPONSES_UNIT_EXECUTOR
+    with _OPENAI_RESPONSES_UNIT_EXECUTOR_LOCK:
+        if _OPENAI_RESPONSES_UNIT_EXECUTOR is None:
+            _OPENAI_RESPONSES_UNIT_EXECUTOR = ThreadPoolExecutor(
+                max_workers=_OPENAI_RESPONSES_UNIT_PARALLELISM_MAX,
+                thread_name_prefix="headroom-openai-unit",
+            )
+        return _OPENAI_RESPONSES_UNIT_EXECUTOR
+
+
+def _openai_responses_unit_cache_key(
+    unit: Any,
+    *,
+    model: str,
+    target_ratio: float | None = None,
+) -> str:
+    text_hash = hashlib.sha256(unit.text.encode("utf-8", errors="replace")).hexdigest()
+    key_payload = {
+        "version": _OPENAI_RESPONSES_UNIT_CACHE_VERSION,
+        "model": model,
+        "provider": unit.provider,
+        "endpoint": unit.endpoint,
+        "role": unit.role,
+        "item_type": unit.item_type,
+        "cache_zone": unit.cache_zone,
+        "mutable": unit.mutable,
+        "min_bytes": unit.min_bytes,
+        "context": unit.context,
+        "question": unit.question,
+        "bias": unit.bias,
+        "metadata": unit.metadata,
+        "target_ratio": target_ratio,
+        "text_sha256": text_hash,
+    }
+    serialized = json.dumps(key_payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _openai_responses_result_with_cache_hit(result: Any) -> Any:
+    router_result = getattr(result, "router_result", None)
+    if router_result is None:
+        return result
+    return replace(result, router_result=replace(router_result, cache_hit=True))
 
 
 def _codex_ws_text_shape(text: str) -> str:
@@ -145,23 +473,27 @@ def _json_byte_len(value: Any) -> int:
 
 def _compact_openai_tool_schema_value(
     value: Any,
+    _parent_key: str | None = None,
 ) -> Any:
     if isinstance(value, list):
-        return [_compact_openai_tool_schema_value(item) for item in value]
+        return [_compact_openai_tool_schema_value(item, _parent_key) for item in value]
 
     if not isinstance(value, dict):
         return value
 
     compacted: dict[str, Any] = {}
     for key, child in value.items():
-        if key in _OPENAI_TOOL_SCHEMA_DROP_KEYS:
+        # Don't drop keys that are property *names* inside a JSON Schema
+        # `properties` object — only drop them when they are schema annotations.
+        # e.g. a tool with a field literally named "title" must not be stripped.
+        if _parent_key != "properties" and key in _OPENAI_TOOL_SCHEMA_DROP_KEYS:
             continue
 
         if key == "description" and isinstance(child, str):
             compacted[key] = " ".join(child.split())
             continue
 
-        compacted[key] = _compact_openai_tool_schema_value(child)
+        compacted[key] = _compact_openai_tool_schema_value(child, key)
 
     return compacted
 
@@ -182,6 +514,29 @@ def _compact_openai_responses_tools(
     updated = copy.deepcopy(payload)
     updated["tools"] = compacted_tools
     return updated, True, before, after
+
+
+def _ensure_responses_store_for_memory_tools(
+    payload: dict[str, Any],
+    *,
+    memory_tools_injected: bool,
+) -> bool:
+    """Keep Responses API memory-tool continuations addressable.
+
+    Memory tools are transparent to clients: Headroom executes the emitted
+    function_call, then sends function_call_output in a continuation request
+    using previous_response_id. OpenAI only allows that continuation when the
+    previous response was stored. Clients such as pi/Codex can set store=false
+    to avoid retaining ordinary responses, but that makes memory-tool
+    continuations fail with previous_response_not_found.
+
+    Return True when this function changes the payload.
+    """
+
+    if memory_tools_injected and payload.get("store") is False:
+        payload["store"] = True
+        return True
+    return False
 
 
 def _responses_input_item_text_bytes(item: Any) -> int:
@@ -205,6 +560,317 @@ def _responses_input_item_text_bytes(item: Any) -> int:
         return total
 
     return _json_byte_len(item)
+
+
+_RESPONSES_OUTPUT_ITEM_TYPES = frozenset(
+    {
+        "custom_tool_call_output",
+        "function_call_output",
+        "local_shell_call_output",
+        "apply_patch_call_output",
+    }
+)
+
+
+def _responses_part_text(value: Any) -> str:
+    """Best-effort text from a Responses item field (string or part list)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        texts = []
+        for part in value:
+            if isinstance(part, str):
+                texts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                texts.append(part["text"])
+        return "\n".join(t for t in texts if t)
+    return ""
+
+
+def _responses_input_to_waste_messages(instructions: Any, input_data: Any) -> list[dict[str, Any]]:
+    """Convert a Responses payload to OpenAI-style messages for waste parsing (#820).
+
+    Telemetry-only — never used as a compression input. Tool output items
+    become ``role="tool"`` messages so tool results (where most waste lives)
+    reach ``parse_messages``; ``message`` items keep their role and joined
+    part text.
+    """
+    messages: list[dict[str, Any]] = []
+    if isinstance(instructions, str) and instructions:
+        messages.append({"role": "system", "content": instructions})
+    if isinstance(input_data, str):
+        if input_data:
+            messages.append({"role": "user", "content": input_data})
+        return messages
+    if not isinstance(input_data, list):
+        return messages
+    for item in input_data:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") in _RESPONSES_OUTPUT_ITEM_TYPES:
+            text = _responses_part_text(item.get("output"))
+            if text:
+                message: dict[str, Any] = {"role": "tool", "content": text}
+                call_id = item.get("call_id")
+                if isinstance(call_id, str) and call_id:
+                    message["tool_call_id"] = call_id
+                messages.append(message)
+            continue
+        text = _responses_part_text(item.get("content"))
+        if text:
+            role = item.get("role")
+            messages.append(
+                {"role": role if isinstance(role, str) and role else "user", "content": text}
+            )
+    return messages
+
+
+def _has_headroom_retrieve_tool_responses(tools: Any) -> bool:
+    """Return True when the Responses API tool list includes CCR retrieve.
+
+    Responses API tool defs are flat (``{"type": "function", "name": ...}``)
+    rather than nested under a "function" key like chat-completions
+    tool_calls, so this can't reuse the chat-completions tool-list check.
+    Mirrors ``AnthropicHandler._has_headroom_retrieve_tool``.
+    """
+    from headroom.ccr import CCR_TOOL_NAME
+
+    if not isinstance(tools, list):
+        return False
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("name") == CCR_TOOL_NAME:
+            return True
+        function = tool.get("function")
+        if isinstance(function, dict) and function.get("name") == CCR_TOOL_NAME:
+            return True
+    return False
+
+
+def _responses_input_to_items(input_data: Any) -> list[dict[str, Any]]:
+    """Normalize a Responses ``input`` field into an item list for CCR continuation.
+
+    ``input`` is either a plain string or an already-item-shaped list; the
+    CCR continuation loop needs a list it can append output/tool-result
+    items onto.
+    """
+    if isinstance(input_data, list):
+        return list(input_data)
+    if isinstance(input_data, str) and input_data:
+        return [{"role": "user", "content": input_data}]
+    return []
+
+
+def _dedup_responses_output_items(
+    items: list[dict[str, Any]],
+    output_types: frozenset[str],
+    count_tokens: Any = None,
+) -> tuple[int, int]:
+    """Cross-turn verbatim de-dup over Responses tool-output items (mutates in place).
+
+    A file re-read on the Responses path (e.g. Codex) comes back as a repeated
+    ``function_call_output`` whose ``output`` string carries the same file body
+    under per-call-varying ``Chunk ID`` / ``Wall time`` headers. Per-unit
+    compression cannot fold that — it is inherently cross-item. This collects the
+    tool-output ``.output`` strings in request order and runs the SAME
+    prefix-monotonic, keep-earliest ``dedup_blocks`` the chat path uses: the
+    earliest copy stays verbatim (it is the in-context reference and lives in the
+    cached prefix), later duplicates fold to a one-line pointer. Longest-span
+    matching folds the identical body and leaves the varying header intact.
+
+    Returns ``(spans_folded, tokens_saved)`` — ``tokens_saved`` is 0 when no
+    ``count_tokens`` callable is given. Never raises on malformed input.
+    """
+    try:
+        from headroom.transforms.cross_turn_dedup import DedupBlock, dedup_blocks
+    except Exception:
+        return 0, 0
+
+    locs: list[int] = []
+    blocks: list[DedupBlock] = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict) or item.get("type") not in output_types:
+            continue
+        out = item.get("output")
+        if isinstance(out, str) and out:
+            locs.append(i)
+            blocks.append(DedupBlock(text=out, turn=i, protected=False))
+    if len(blocks) < 2:
+        return 0, 0
+
+    deduped, stats = dedup_blocks(blocks)
+    if not stats.get("spans_folded"):
+        return 0, 0
+
+    tokens_saved = 0
+    for idx, orig, new in zip(locs, blocks, deduped):
+        if new.text == orig.text:
+            continue
+        if count_tokens is not None:
+            try:
+                tokens_saved += max(0, int(count_tokens(orig.text)) - int(count_tokens(new.text)))
+            except Exception:
+                pass
+        items[idx]["output"] = new.text
+    return int(stats["spans_folded"]), tokens_saved
+
+
+def _openai_responses_to_sse(response: dict[str, Any]) -> list[bytes]:
+    """Convert a complete Responses API JSON body into a minimal SSE stream.
+
+    Used only for the buffered-CCR path: the client asked for
+    ``stream: true`` but we forced a non-streaming upstream call so CCR
+    retrieval could be resolved server-side. This reconstructs just enough
+    of the real event sequence (``response.created`` + ``response.completed``)
+    for Responses API clients that key off the terminal event's full
+    response object — it does not replay incremental output-item/text
+    deltas. Mirrors the equivalent simplification in
+    ``StreamingMixin._response_to_sse`` for the Anthropic buffered path.
+    """
+    created_response = {**response, "status": "in_progress", "output": []}
+    events: list[bytes] = []
+    for seq, (event_type, event_response) in enumerate(
+        (
+            ("response.created", created_response),
+            ("response.completed", response),
+        )
+    ):
+        payload = {
+            "type": event_type,
+            "sequence_number": seq,
+            "response": event_response,
+        }
+        events.append(f"event: {event_type}\ndata: {json.dumps(payload)}\n\n".encode())
+    events.append(b"data: [DONE]\n\n")
+    return events
+
+
+def _output_shaping_holdout_fraction() -> float:
+    from headroom.proxy import runtime_env
+
+    try:
+        return float(runtime_env.getenv("HEADROOM_OUTPUT_HOLDOUT", "0") or "0")
+    except ValueError:
+        return 0.0
+
+
+def _shape_openai_responses_for_output(
+    payload: dict[str, Any],
+    *,
+    input_tokens: int,
+    model: str,
+    conversation_key: str | None = None,
+) -> Any:
+    """Apply OpenAI Responses output shaping and attach holdout labels."""
+    from headroom.proxy.output_savings import (
+        assign_arm,
+        conversation_key_from_body,
+        stratum_key,
+        stratum_label,
+    )
+    from headroom.proxy.output_shaper import (
+        OutputShaperSettings,
+        ShapeResult,
+        classify_openai_responses_input,
+        resolve_verbosity_level,
+        shape_openai_responses_request,
+    )
+
+    settings = OutputShaperSettings.from_env()
+    result = ShapeResult()
+    if not settings.enabled:
+        return result
+
+    assert result.labels is not None
+    key = conversation_key or conversation_key_from_body(payload)
+    arm = assign_arm(key, _output_shaping_holdout_fraction())
+    turn_kind = classify_openai_responses_input(payload.get("input")).value
+    stratum = stratum_key(
+        turn_kind=turn_kind,
+        input_tokens=input_tokens,
+        model=model or str(payload.get("model") or ""),
+        has_tools=bool(payload.get("tools")),
+    )
+    result.labels.append(stratum_label(arm, stratum))
+    if arm == "control":
+        return result
+
+    level, _source = resolve_verbosity_level(settings)
+    shaped = shape_openai_responses_request(
+        payload,
+        settings=settings,
+        level_override=level,
+    )
+    shaped.labels = [*result.labels, *(shaped.labels or [])]
+    return shaped
+
+
+def _append_unique_transforms(transforms: list[str], labels: list[str] | None) -> None:
+    for label in labels or []:
+        if label not in transforms:
+            transforms.append(label)
+
+
+def _openai_responses_payload_input_tokens(
+    payload: dict[str, Any],
+    token_provider: Any,
+) -> int:
+    try:
+        tokenizer = token_provider.get_token_counter(str(payload.get("model") or ""))
+        return max(0, int(tokenizer.count_text(_json_debug_dumps(payload))))
+    except Exception:
+        return max(0, _json_byte_len(payload) // 4)
+
+
+def _openai_response_create_frame_input_tokens(
+    raw_msg: str,
+    token_provider: Any,
+) -> int:
+    try:
+        parsed = json.loads(raw_msg)
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(parsed, dict) or parsed.get("type") != "response.create":
+        return 0
+    payload = parsed.get("response") if isinstance(parsed.get("response"), dict) else parsed
+    if not isinstance(payload, dict):
+        return 0
+    return _openai_responses_payload_input_tokens(payload, token_provider)
+
+
+def _shape_openai_response_create_frame(
+    raw_msg: str,
+    *,
+    input_tokens: int,
+    conversation_key: str | None = None,
+) -> tuple[str, bool, list[str], str | None]:
+    try:
+        parsed = json.loads(raw_msg)
+    except json.JSONDecodeError:
+        return raw_msg, False, [], "non_json"
+    if not isinstance(parsed, dict) or parsed.get("type") != "response.create":
+        return raw_msg, False, [], "not_response_create"
+
+    wrapped = isinstance(parsed.get("response"), dict)
+    payload = parsed["response"] if wrapped else parsed
+    if not isinstance(payload, dict):
+        return raw_msg, False, [], "invalid_inner_payload"
+
+    result = _shape_openai_responses_for_output(
+        payload,
+        input_tokens=input_tokens,
+        model=str(payload.get("model") or ""),
+        conversation_key=conversation_key,
+    )
+    labels = list(result.labels or [])
+    if not result.changed:
+        return raw_msg, False, labels, None
+
+    if wrapped:
+        parsed["response"] = payload
+        return json.dumps(parsed), True, labels, None
+    return json.dumps(payload), True, labels, None
 
 
 def _openai_responses_context_budget(payload: dict[str, Any]) -> dict[str, Any]:
@@ -259,6 +925,35 @@ RESPONSES_CONTEXT_SEARCH_TIMEOUT_SECONDS = 2.0
 # typically sends the first frame within a few hundred milliseconds of the
 # accept) but short enough to bound the damage from a hung peer.
 WS_FIRST_FRAME_TIMEOUT_SECONDS = 60.0
+
+
+def _extract_codex_handshake_headers(upstream: Any) -> list[tuple[str, str]]:
+    """Return the ``x-codex-*`` headers from an upstream WS handshake response.
+
+    OpenAI delivers the Codex subscription/rate-limit window only on the
+    WebSocket handshake response headers (not in data frames). We forward
+    that subset onto the client-facing 101 so Codex, ``/stats``, and the
+    headroom-desktop gauge can all read the live window. Filtered strictly
+    to ``x-codex-*`` -- never ``set-cookie``/``authorization``/etc.
+    """
+    resp = getattr(upstream, "response", None)
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return []
+    raw_items = getattr(headers, "raw_items", None)
+    try:
+        items = list(raw_items()) if callable(raw_items) else list(headers.items())
+    except Exception:
+        return []
+    out: list[tuple[str, str]] = []
+    for name, value in items:
+        name_str = name.decode("latin-1") if isinstance(name, bytes | bytearray) else str(name)
+        if name_str.lower().startswith("x-codex-"):
+            value_str = (
+                value.decode("latin-1") if isinstance(value, bytes | bytearray) else str(value)
+            )
+            out.append((name_str, value_str))
+    return out
 
 
 def _infer_openai_cache_write_tokens(input_tokens: int, cache_read_tokens: int) -> int:
@@ -355,33 +1050,91 @@ def _resolve_codex_routing_headers(headers: dict[str, str]) -> tuple[dict[str, s
     return resolved, False
 
 
+def _prefers_http1_passthrough(base_url: str) -> bool:
+    """Whether passthrough to this host must use HTTP/1.1.
+
+    ChatGPT's Cloudflare edge issues a managed challenge to our HTTP/2
+    fingerprint on sensitive account endpoints; HTTP/1.1 is accepted.
+    """
+    host = (urlparse(base_url).hostname or "").lower()
+    return host == "chatgpt.com" or host.endswith(".chatgpt.com")
+
+
 class OpenAIHandlerMixin:
     """Mixin providing OpenAI API handler methods for HeadroomProxy."""
 
     OPENAI_RESPONSES_ROUTER_MIN_BYTES = 512
-    OPENAI_RESPONSES_OUTPUT_TYPES = {
-        "custom_tool_call_output",
-        "function_call_output",
-        "local_shell_call_output",
-        "apply_patch_call_output",
-    }
+    OPENAI_RESPONSES_OUTPUT_TYPES = _RESPONSES_OUTPUT_ITEM_TYPES
+
+    def _openai_responses_unit_cache(self) -> tuple[Any, OrderedDict[str, Any]]:
+        with _OPENAI_RESPONSES_UNIT_CACHE_INIT_LOCK:
+            lock = getattr(self, "_openai_responses_unit_cache_lock", None)
+            if lock is None:
+                lock = threading.RLock()
+                self._openai_responses_unit_cache_lock = lock
+            cache = getattr(self, "_openai_responses_unit_result_cache", None)
+            if cache is None:
+                cache = OrderedDict()
+                self._openai_responses_unit_result_cache = cache
+            return lock, cache
+
+    def _get_openai_responses_cached_unit(self, key: str) -> Any | None:
+        lock, cache = self._openai_responses_unit_cache()
+        with lock:
+            result = cache.get(key)
+            if result is None:
+                return None
+            cache.move_to_end(key)
+        return _openai_responses_result_with_cache_hit(result)
+
+    def _store_openai_responses_cached_unit(self, key: str, result: Any) -> None:
+        lock, cache = self._openai_responses_unit_cache()
+        with lock:
+            cache[key] = result
+            cache.move_to_end(key)
+            while len(cache) > _OPENAI_RESPONSES_UNIT_CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
 
     @staticmethod
     def _headroom_bypass_enabled(headers: Any) -> bool:
         """Return True when inbound headers request full passthrough."""
         return _headroom_bypass_enabled(headers)
 
+    def _resolve_openai_upstream(self, request: Request) -> str:
+        """Return the OpenAI upstream base URL for ``request``.
+
+        Honors the ``x-headroom-base-url`` request header so OpenAI-compatible
+        gateways (LiteLLM, CPA, self-hosted vLLM, Azure OpenAI) route through
+        the dedicated ``/v1/chat/completions`` and ``/v1/responses`` handlers,
+        not just the generic passthrough route that already honors it. Falls
+        back to the configured ``OPENAI_API_URL`` (``OPENAI_TARGET_API_URL``).
+        """
+        return _resolve_openai_upstream_base(request.headers) or self.OPENAI_API_URL
+
     @staticmethod
     def _strict_previous_turn_frozen_count(
         messages: list[dict[str, Any]],
         base_frozen_count: int,
     ) -> int:
-        """Freeze all prior turns in cache mode; only final user turn is mutable."""
+        """Freeze all prior turns in cache mode; only the final OBSERVATION turn
+        is mutable (the newest delta we compress-once-then-freeze).
+
+        The newest observation is the compressible delta. Its role depends on the
+        harness: text/back-tick harnesses (mini-swe-agent, Codex) append it as
+        ``role:"user"``, but OpenAI function-calling harnesses (Kimi / any
+        fireworks/OpenAI-compatible tool-based model) append it as ``role:"tool"``
+        (and legacy function-calling as ``role:"function"``). Gating solely on
+        ``role == "user"`` froze the ENTIRE conversation on every OpenAI
+        tool-based turn — so NOTHING was ever compressed on those models (the
+        delta was frozen before the content router saw it). Treat tool/function
+        observations as the mutable tail too; assistant/system endings still
+        freeze everything (they are not observations).
+        """
         if not messages:
             return base_frozen_count
         final_idx = len(messages) - 1
-        if messages[final_idx].get("role") == "user":
-            return max(base_frozen_count, final_idx)
+        if messages[final_idx].get("role") in ("user", "tool", "function"):
+            return final_idx
         return len(messages)
 
     @staticmethod
@@ -463,6 +1216,10 @@ class OpenAIHandlerMixin:
         if router is None:
             logger.debug("[%s] OpenAI Responses ContentRouter unavailable", request_id)
             return payload, False, 0, [], {}, [], 0
+        profile_kwargs = proxy_pipeline_kwargs(getattr(self, "config", None))
+        unit_target_ratio = profile_kwargs.get("target_ratio")
+        if unit_target_ratio is not None:
+            unit_target_ratio = float(unit_target_ratio)
 
         try:
             tokenizer = self.openai_provider.get_token_counter(model)
@@ -497,18 +1254,43 @@ class OpenAIHandlerMixin:
                 item["output"] = replacement
 
         headroom_retrieve_call_ids: set[str] = set()
+        # Map each Responses tool call to its name so that outputs belonging to
+        # excluded tools (HEADROOM_EXCLUDE_TOOLS) can be protected from
+        # compression. The chat/Anthropic paths get this via
+        # ContentRouter._build_tool_name_map; the Responses payload carries the
+        # name on the `function_call` item and the originating call_id on the
+        # matching `function_call_output`, so we correlate them here.
+        function_name_by_call_id: dict[str, str] = {}
         for item in items:
             if not isinstance(item, dict):
                 continue
             if item.get("type") != "function_call":
                 continue
             name = item.get("name")
+            call_id = item.get("call_id")
+            if isinstance(name, str) and isinstance(call_id, str) and call_id:
+                function_name_by_call_id[call_id] = name
             if isinstance(name, str) and (
                 name == "headroom_retrieve" or name.endswith("__headroom_retrieve")
             ):
-                call_id = item.get("call_id")
                 if isinstance(call_id, str) and call_id:
                     headroom_retrieve_call_ids.add(call_id)
+
+        # Resolve the effective exclude set once (None -> built-in defaults),
+        # mirroring ContentRouter's policy. exclude_tools already contains both
+        # original and lowercased name variants (see _parse_exclude_tools), but
+        # we also test the lowercased name defensively for case-insensitivity.
+        from headroom.config import DEFAULT_EXCLUDE_TOOLS, is_tool_excluded
+
+        router_exclude_tools = getattr(router.config, "exclude_tools", None)
+        effective_exclude_tools = (
+            router_exclude_tools if router_exclude_tools is not None else DEFAULT_EXCLUDE_TOOLS
+        )
+        excluded_call_ids: set[str] = {
+            call_id
+            for call_id, fn_name in function_name_by_call_id.items()
+            if is_tool_excluded(fn_name, effective_exclude_tools)
+        }
 
         timing_sink: dict[str, float] = timing if timing is not None else {}
 
@@ -519,6 +1301,10 @@ class OpenAIHandlerMixin:
 
         extraction_started = time.perf_counter()
         candidates: list[tuple[int, tuple[str, int | None], str]] = []
+        # Excluded-tool outputs that are losslessly foldable (grep/log/json):
+        # (item_index, slot_ref, folded_text, original_text). Spliced after the
+        # normal candidate compression — no ML, byte/data-lossless only.
+        lossless_excluded: list[tuple[int, tuple[str, int | None], str, str]] = []
         extraction_debug: list[dict[str, Any]] = []
         for idx, item in enumerate(items):
             if not isinstance(item, dict):
@@ -545,6 +1331,35 @@ class OpenAIHandlerMixin:
                                 "reason": "headroom_retrieve_output_protected",
                                 "item_type": item_type,
                                 "call_id": call_id,
+                                "item": item,
+                            }
+                        )
+                    continue
+                if isinstance(call_id, str) and call_id in excluded_call_ids:
+                    # Protected from lossy compression — but grep/log/json output
+                    # can still be losslessly compacted. Reuse the router helper
+                    # so the Responses path matches the chat/Anthropic behavior.
+                    excl_out = item.get("output")
+                    fold = (
+                        router._lossless_compact_excluded(excl_out)
+                        if isinstance(excl_out, str)
+                        else None
+                    )
+                    if fold is not None:
+                        lossless_excluded.append((idx, ("output", None), fold[0], excl_out))
+                    if debug_enabled:
+                        extraction_debug.append(
+                            {
+                                "index": idx,
+                                "eligible": False,
+                                "reason": (
+                                    "exclude_tools_lossless_fold"
+                                    if fold is not None
+                                    else "exclude_tools_protected"
+                                ),
+                                "item_type": item_type,
+                                "call_id": call_id,
+                                "tool_name": function_name_by_call_id.get(call_id),
                                 "item": item,
                             }
                         )
@@ -600,7 +1415,7 @@ class OpenAIHandlerMixin:
             payload=payload,
             extraction=extraction_debug,
         )
-        if not candidates:
+        if not candidates and not lossless_excluded:
             _log(
                 "codex_compression_payload_result",
                 modified=False,
@@ -694,22 +1509,78 @@ class OpenAIHandlerMixin:
             # `elapsed_ms=60000+` in production logs even though they did
             # no work. With the semaphore deleted, this timer is honest.
             unit_started = time.perf_counter()
-            result = compress_unit_with_router(routed.unit, router=router, tokenizer=tokenizer)
+            result = compress_unit_with_router(
+                routed.unit,
+                router=router,
+                tokenizer=tokenizer,
+                target_ratio=unit_target_ratio,
+            )
             elapsed_ms = (time.perf_counter() - unit_started) * 1000.0
             return routed.slot, result, elapsed_ms
 
-        # Units run serially within the frame-level worker thread. Frame-
-        # level parallelism is already provided by
-        # ``self._compression_executor`` (32 workers, sized
-        # ``min(32, cpu*4)``), which `_run_compression_in_executor`
-        # dispatches each frame onto. The prior per-call
-        # ``ThreadPoolExecutor`` + module-global
-        # ``threading.BoundedSemaphore(10)`` caused production cascades
-        # under ≥10 concurrent Codex sessions; both are deleted.
         router_total_started = time.perf_counter()
-        routed_results = [_compress_routed_unit(routed) for routed in routed_units]
+        routed_results: list[tuple[object, Any, float] | None] = [None] * len(routed_units)
+        cache_misses: list[tuple[int, str, RoutedCompressionUnit]] = []
+        cache_miss_followers: dict[str, list[int]] = {}
+        for unit_idx, routed in enumerate(routed_units):
+            cache_key = _openai_responses_unit_cache_key(
+                routed.unit,
+                model=model,
+                target_ratio=unit_target_ratio,
+            )
+            cached = self._get_openai_responses_cached_unit(cache_key)
+            if cached is not None:
+                routed_results[unit_idx] = (routed.slot, cached, 0.0)
+                continue
+            if cache_key in cache_miss_followers:
+                cache_miss_followers[cache_key].append(unit_idx)
+                continue
+            cache_miss_followers[cache_key] = []
+            cache_misses.append((unit_idx, cache_key, routed))
 
-        for _, result, elapsed_ms in routed_results:
+        def _compress_and_store(
+            unit_idx: int,
+            cache_key: str,
+            routed: RoutedCompressionUnit,
+        ) -> tuple[int, str, tuple[object, Any, float]]:
+            slot, result, elapsed_ms = _compress_routed_unit(routed)
+            self._store_openai_responses_cached_unit(cache_key, result)
+            return unit_idx, cache_key, (slot, result, elapsed_ms)
+
+        def _record_routed_result(
+            unit_idx: int,
+            cache_key: str,
+            routed_result: tuple[object, Any, float],
+        ) -> None:
+            routed_results[unit_idx] = routed_result
+            _slot, result, _elapsed_ms = routed_result
+            for follower_idx in cache_miss_followers.get(cache_key, []):
+                routed_results[follower_idx] = (
+                    routed_units[follower_idx].slot,
+                    _openai_responses_result_with_cache_hit(result),
+                    0.0,
+                )
+
+        parallelism = _openai_responses_unit_parallelism()
+        if len(cache_misses) > 1 and parallelism > 1:
+            executor = _openai_responses_unit_executor()
+            for start in range(0, len(cache_misses), parallelism):
+                batch = cache_misses[start : start + parallelism]
+                futures = [executor.submit(_compress_and_store, *item) for item in batch]
+                for future in as_completed(futures):
+                    unit_idx, cache_key, routed_result = future.result()
+                    _record_routed_result(unit_idx, cache_key, routed_result)
+        else:
+            for unit_idx, cache_key, routed in cache_misses:
+                _record_routed_result(
+                    unit_idx,
+                    cache_key,
+                    _compress_and_store(unit_idx, cache_key, routed)[2],
+                )
+
+        ordered_routed_results = [result for result in routed_results if result is not None]
+
+        for _, result, elapsed_ms in ordered_routed_results:
             router_chain = list(result.router_result.strategy_chain) if result.router_result else []
             router_content_type = (
                 result.router_result.routing_log[0].content_type.value
@@ -766,7 +1637,7 @@ class OpenAIHandlerMixin:
         _add_timing("compression_units_router_loop", router_total_started)
 
         apply_started = time.perf_counter()
-        for slot, result, _elapsed_ms in routed_results:
+        for slot, result, _elapsed_ms in ordered_routed_results:
             item_idx, slot_ref = slot
             router_chain = list(result.router_result.strategy_chain) if result.router_result else []
             for s in router_chain:
@@ -820,6 +1691,40 @@ class OpenAIHandlerMixin:
                 if transform not in transforms:
                     transforms.append(transform)
         _add_timing("compression_unit_apply_results", apply_started)
+
+        # Splice byte/data-lossless folds of excluded tool outputs (grep/log/
+        # json). These skip the ML compressor entirely — the fold is already
+        # information-preserving — so "excluded = no lossy" still holds.
+        for e_idx, e_slot, e_folded, e_orig in lossless_excluded:
+            e_target = updated_items[e_idx] if e_idx < len(updated_items) else None
+            if not isinstance(e_target, dict):
+                continue
+            _set_slot_text(e_target, e_slot, e_folded)
+            modified = True
+            e_before = tokenizer.count_text(e_orig)
+            e_saved = e_before - tokenizer.count_text(e_folded)
+            if e_saved > 0:
+                tokens_saved_total += e_saved
+            attempted_input_tokens += e_before
+            if "router:excluded:lossless" not in transforms:
+                transforms.append("router:excluded:lossless")
+
+        # Cross-turn dedup over tool-output slots (Codex/Responses re-reads): a
+        # repeated function_call_output.output folds to a one-line pointer to the
+        # earlier copy. Per-unit compression above can't do this — it is
+        # inherently cross-item. Keep-earliest + prefix-monotonic: the earlier
+        # (cached-prefix) copy is never rewritten, so appending a turn does not
+        # change cached bytes. Runs on the post-per-unit forms, mirroring the
+        # chat path (ContentRouter._cross_turn_dedup_messages runs last there too).
+        if getattr(router, "_cross_turn_dedup_enabled", False):
+            dd_folded, dd_saved = _dedup_responses_output_items(
+                updated_items, self.OPENAI_RESPONSES_OUTPUT_TYPES, tokenizer.count_text
+            )
+            if dd_folded:
+                modified = True
+                tokens_saved_total += dd_saved
+                if "router:responses_cross_turn_dedup" not in transforms:
+                    transforms.append("router:responses_cross_turn_dedup")
 
         _log(
             "codex_compression_payload_result",
@@ -933,6 +1838,50 @@ class OpenAIHandlerMixin:
                     tools_bytes_after=tools_after_bytes,
                     tools_bytes_saved=tools_before_bytes - tools_after_bytes,
                 )
+
+        # Server-side Tool Search deferral (OpenAI Responses, gpt-5.4+): mark
+        # non-core function/MCP tools defer_loading + inject {"type": "tool_search"}
+        # so OpenAI keeps their heavy parameter schemas out of the model's context
+        # until searched (every tool stays callable, cache preserved). No-op for
+        # older models / small tool sets / clients already using tool search. The
+        # deferred defs still ride in the request body (OpenAI needs them to load
+        # on demand), so this is a provider-side context saving, not a request-byte
+        # one — hence a transform tag but no tokens_saved claim.
+        from headroom.proxy.helpers import inject_tool_search_deferral_openai
+
+        _deferred_tools = inject_tool_search_deferral_openai(working.get("tools"), model)
+        if _deferred_tools is not working.get("tools"):
+            if working is payload:
+                working = copy.deepcopy(payload)
+            working["tools"] = _deferred_tools
+            modified = True
+            transforms.append("openai:responses:tool_search_deferral")
+
+        # Turn hooks (opt-in extensions): a registered hook may inspect or rewrite
+        # the outbound tools before we send — the extensible counterpart to the
+        # built-in deferral above. Gated on the registry so it is a no-op (no copy,
+        # no context construction) when no hook is registered.
+        from headroom.proxy.turn_hooks import (
+            TurnContext,
+            registered_turn_hooks,
+            run_request_hooks,
+        )
+
+        if registered_turn_hooks():
+            if working is payload:
+                working = copy.deepcopy(payload)
+            _req_ctx = TurnContext(
+                provider="openai",
+                model=str(model),
+                messages=working.get("input") or working.get("messages") or [],
+                tools=working.get("tools"),
+                config=getattr(self, "config", None),
+            )
+            run_request_hooks(_req_ctx)
+            if _req_ctx.tools is not working.get("tools"):
+                working["tools"] = _req_ctx.tools
+            modified = True
+            transforms.append("openai:responses:turn_hook")
 
         live_units_started = time.perf_counter()
         (
@@ -1069,6 +2018,7 @@ class OpenAIHandlerMixin:
         *,
         model: str,
         request_id: str,
+        timeout: float = COMPRESSION_TIMEOUT_SECONDS,
     ) -> tuple[dict[str, Any], bool, int, list[str], str | None, int, int, int, dict[str, float]]:
         timing: dict[str, float] = {}
 
@@ -1091,7 +2041,7 @@ class OpenAIHandlerMixin:
 
         result = await self._run_compression_in_executor(
             _compress,
-            timeout=COMPRESSION_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
         if len(result) == 8:
             return (*result, timing)
@@ -1163,6 +2113,17 @@ class OpenAIHandlerMixin:
         model = body.get("model", "unknown")
         messages = body.get("messages", [])
         original_client_messages = copy.deepcopy(messages)
+        custom_upstream_base_url = _resolve_openai_upstream_base(request.headers)
+        upstream_base_url = self._resolve_openai_upstream(request)
+        handler_path_suffix = _resolve_openai_chat_handler_path(
+            upstream_base_url,
+            model,
+        )
+        handler_path = (
+            _resolve_openai_handler_path(request.headers, handler_path=handler_path_suffix)
+            if custom_upstream_base_url is not None
+            else f"/v1{handler_path_suffix}"
+        )
         input_event = self.pipeline_extensions.emit(
             PipelineStage.INPUT_RECEIVED,
             operation="proxy.request",
@@ -1171,7 +2132,7 @@ class OpenAIHandlerMixin:
             model=model,
             messages=messages,
             tools=body.get("tools"),
-            metadata={"path": "/v1/chat/completions", "stream": body.get("stream", False)},
+            metadata={"path": handler_path, "stream": body.get("stream", False)},
         )
         if input_event.messages is not None:
             messages = input_event.messages
@@ -1219,7 +2180,12 @@ class OpenAIHandlerMixin:
             try:
                 compressor = _get_image_compressor()
                 if compressor and compressor.has_images(messages):
-                    messages = compressor.compress(messages, provider="openai")
+                    # Offload CPU-bound image compression onto the bounded
+                    # executor (same as text compression); inline blocked the loop.
+                    messages = await self._run_compression_in_executor(
+                        lambda: compressor.compress(messages, provider="openai"),
+                        timeout=COMPRESSION_TIMEOUT_SECONDS,
+                    )
                     if compressor.last_result:
                         logger.info(
                             f"[{request_id}] Image: {compressor.last_result.technique.value} "
@@ -1227,6 +2193,10 @@ class OpenAIHandlerMixin:
                             f"{compressor.last_result.original_tokens} → "
                             f"{compressor.last_result.compressed_tokens} tokens)"
                         )
+            except Exception as e:
+                # Image compression is best-effort — fail open on timeout/error and
+                # forward the original messages, matching the text path.
+                logger.warning(f"[{request_id}] Image compression failed: {type(e).__name__}: {e}")
             finally:
                 if compressor and hasattr(compressor, "close"):
                     compressor.close()
@@ -1234,6 +2204,12 @@ class OpenAIHandlerMixin:
         headers = dict(request.headers.items())
         headers.pop("host", None)
         headers.pop("content-length", None)
+        # The parsed body was already content-decoded upstream, so the bytes we
+        # forward are plain JSON. A stale content-encoding makes OpenAI try to
+        # decompress already-decoded JSON and reject it with HTTP 400 (#1542 —
+        # same fix the /v1/responses path already carries).
+        headers.pop("content-encoding", None)
+        headers.pop("transfer-encoding", None)
         # Strip accept-encoding so httpx negotiates its own encoding.
         # Cloudflare Workers forward "br, zstd" which OpenAI may honor;
         # if httpx lacks brotli support the response body is undecipherable → 502.
@@ -1258,6 +2234,21 @@ class OpenAIHandlerMixin:
             stripped_count=_pre_strip_count_chat,
             request_id=request_id,
         )
+        upstream_base_url = _resolve_openai_upstream_base(request.headers)
+        handler_path = (
+            _resolve_openai_handler_path(
+                request.headers,
+                handler_path=_OPENAI_CHAT_COMPLETIONS_PATH,
+            )
+            if upstream_base_url is not None
+            else "/v1/chat/completions"
+        )
+        _, custom_chat_provider = _custom_base_passthrough_telemetry(
+            request.method,
+            handler_path,
+            upstream_base_url or "",
+        )
+        openai_chat_outcome_provider = custom_chat_provider or "openai"
 
         # Memory: Get user ID when memory is enabled. Reads `request.headers`
         # directly because `headers` was stripped of `x-headroom-*` for the
@@ -1308,15 +2299,45 @@ class OpenAIHandlerMixin:
             rate_key = headers.get("authorization", "default")[:20]
             allowed, wait_seconds = await self.rate_limiter.check_request(rate_key)
             if not allowed:
-                await self.metrics.record_rate_limited(provider="openai")
+                await self.metrics.record_rate_limited(provider=openai_chat_outcome_provider)
                 raise HTTPException(
                     status_code=429,
                     detail=f"Rate limited. Retry after {wait_seconds:.1f}s",
                 )
 
+        # Snapshot cache-key fields ONCE here (pre-upstream), reused verbatim
+        # at the cache.set site below — re-reading body at set risks a mutated
+        # body (e.g. tools reassigned) and a key mismatch (#327). OpenAI's
+        # system prompt lives inside `messages` (already in the key), so it is
+        # not folded separately. Fold in the response-shaping fields the request
+        # forwards — else two requests with identical messages but a different
+        # reasoning_effort / response_format / sampling config collide and the
+        # second caller is served a response made under other semantics (#1473
+        # review). Transport/metadata fields (stream, store, user, service_tier)
+        # and the deprecated functions API are intentionally excluded.
+        cache_key_fields = {
+            "tools": body.get("tools"),
+            "tool_choice": body.get("tool_choice"),
+            "response_format": body.get("response_format"),
+            "parallel_tool_calls": body.get("parallel_tool_calls"),
+            "temperature": body.get("temperature"),
+            "top_p": body.get("top_p"),
+            "max_tokens": body.get("max_tokens") or body.get("max_completion_tokens"),
+            "stop": body.get("stop"),
+            "seed": body.get("seed"),
+            "presence_penalty": body.get("presence_penalty"),
+            "frequency_penalty": body.get("frequency_penalty"),
+            "logit_bias": body.get("logit_bias"),
+            "n": body.get("n"),
+            "logprobs": body.get("logprobs"),
+            "top_logprobs": body.get("top_logprobs"),
+            "reasoning_effort": body.get("reasoning_effort"),
+            "verbosity": body.get("verbosity"),
+            "modalities": body.get("modalities"),
+        }
         # Check cache
         if self.cache and not stream:
-            cached = await self.cache.get(messages, model)
+            cached = await self.cache.get(messages, model, **cache_key_fields)
             if cached:
                 self.pipeline_extensions.emit(
                     PipelineStage.INPUT_CACHED,
@@ -1325,7 +2346,7 @@ class OpenAIHandlerMixin:
                     provider="openai",
                     model=model,
                     messages=messages,
-                    metadata={"cache_hit": True, "path": "/v1/chat/completions"},
+                    metadata={"cache_hit": True, "path": handler_path},
                 )
                 # Response-cache hit: same pattern as the anthropic
                 # cache-hit site. ``from_response_cache=True`` is the
@@ -1335,7 +2356,7 @@ class OpenAIHandlerMixin:
                 await self._record_request_outcome(
                     RequestOutcome(
                         request_id=request_id,
-                        provider="openai",
+                        provider=openai_chat_outcome_provider,
                         model=model,
                         original_tokens=0,
                         optimized_tokens=0,
@@ -1351,9 +2372,7 @@ class OpenAIHandlerMixin:
                 )
 
                 # Remove compression headers from cached response
-                response_headers = dict(cached.response_headers)
-                response_headers.pop("content-encoding", None)
-                response_headers.pop("content-length", None)
+                response_headers = _sanitize_forwarded_response_headers(cached.response_headers)
 
                 return Response(content=cached.response_body, headers=response_headers)
 
@@ -1429,8 +2448,8 @@ class OpenAIHandlerMixin:
 
         openai_frozen_count = openai_prefix_tracker.get_frozen_message_count()
         if is_cache_mode(self.config.mode):
-            openai_frozen_count = self._strict_previous_turn_frozen_count(
-                original_client_messages,
+            openai_frozen_count = OpenAIHandlerMixin._strict_previous_turn_frozen_count(
+                messages,
                 openai_frozen_count,
             )
 
@@ -1465,8 +2484,14 @@ class OpenAIHandlerMixin:
                     # Zone 1: Swap cached compressed versions
                     working_messages = comp_cache.apply_cached(messages)
 
-                    # Re-freeze boundary
-                    openai_frozen_count = comp_cache.compute_frozen_count(messages)
+                    # Re-freeze boundary. Token mode can use the compression
+                    # cache's positional frozen count. Cache mode must keep the
+                    # latest observation mutable even when the compression
+                    # cache has no compressible entry for it yet; otherwise
+                    # OpenAI-compatible tool-call clients freeze the entire
+                    # conversation and report near-zero savings.
+                    if not is_cache_mode(self.config.mode):
+                        openai_frozen_count = comp_cache.compute_frozen_count(messages)
 
                     result = await self._run_compression_in_executor(
                         lambda: self.openai_pipeline.apply(
@@ -1474,9 +2499,24 @@ class OpenAIHandlerMixin:
                             model=model,
                             model_limit=context_limit,
                             context=extract_user_query(working_messages),
-                            frozen_message_count=openai_frozen_count,
+                            frozen_message_count=(
+                                OpenAIHandlerMixin._strict_previous_turn_frozen_count(
+                                    working_messages,
+                                    openai_frozen_count,
+                                )
+                                if is_cache_mode(self.config.mode)
+                                else openai_frozen_count
+                            ),
                             biases=_hook_biases,
                             compression_policy=compression_policy,
+                            # Thread the savings-profile knobs (e.g.
+                            # HEADROOM_SAVINGS_PROFILE=agent-90) onto the live
+                            # chat-completions path, matching handlers/
+                            # anthropic.py and the dedicated OpenAI compress
+                            # endpoint. Without this the profile's
+                            # compress_user_messages/target_ratio/etc. were
+                            # silently dropped here (#1534).
+                            **proxy_pipeline_kwargs(self.config),
                         ),
                         timeout=COMPRESSION_TIMEOUT_SECONDS,
                     )
@@ -1492,15 +2532,27 @@ class OpenAIHandlerMixin:
                     # so tokens_saved captures both Zone 1 + Zone 2 savings.
                     optimized_tokens = result.tokens_after
                 else:
+                    apply_frozen_count = (
+                        OpenAIHandlerMixin._strict_previous_turn_frozen_count(
+                            messages,
+                            openai_frozen_count,
+                        )
+                        if is_cache_mode(self.config.mode)
+                        else openai_frozen_count
+                    )
                     result = await self._run_compression_in_executor(
                         lambda: self.openai_pipeline.apply(
                             messages=messages,
                             model=model,
                             model_limit=context_limit,
                             context=extract_user_query(messages),
-                            frozen_message_count=openai_frozen_count,
+                            frozen_message_count=apply_frozen_count,
                             biases=_hook_biases,
                             compression_policy=compression_policy,
+                            # Same savings-profile threading as the token-mode
+                            # branch above — the non-token chat path must honor
+                            # the configured profile too (#1534).
+                            **proxy_pipeline_kwargs(self.config),
                         ),
                         timeout=COMPRESSION_TIMEOUT_SECONDS,
                     )
@@ -1515,9 +2567,28 @@ class OpenAIHandlerMixin:
                 if result.waste_signals:
                     waste_signals_dict = result.waste_signals.to_dict()
             except Exception as e:
-                logger.warning(f"Optimization failed: {e}")
+                logger.warning(
+                    f"Optimization failed: {type(e).__name__}: {e}",
+                    exc_info=True,
+                )
                 # Flag compression failure for observability
                 _compression_failed = True
+
+        # Cache-safety (ALL modes): forward the previously-cached (compressed)
+        # prefix byte-identical, so freezing can't bust the prompt cache. See the
+        # matching guard in the Anthropic handler for the full rationale. Append-
+        # only-guarded and idempotent (cache mode already replays).
+        from headroom.cache.prefix_tracker import overlay_cached_prefix
+
+        _ov = overlay_cached_prefix(
+            optimized_messages,
+            original_client_messages,
+            openai_prefix_tracker.get_last_original_messages(),
+            openai_prefix_tracker.get_last_forwarded_messages(),
+        )
+        if _ov != optimized_messages:
+            optimized_messages = _ov
+            optimized_tokens = tokenizer.count_messages(optimized_messages)
 
         # Guard: if "optimization" inflated tokens, revert to originals
         if optimized_tokens > original_tokens:
@@ -1562,6 +2633,9 @@ class OpenAIHandlerMixin:
                 "tokens_before": original_tokens,
                 "tokens_after": optimized_tokens,
                 "transforms_applied": transforms_applied,
+                # Read-only reference for recording extensions (probe
+                # recorder); extensions must not mutate it.
+                "original_messages": original_messages,
             },
         )
         if compressed_event.messages is not None:
@@ -1612,14 +2686,27 @@ class OpenAIHandlerMixin:
                 optimized_messages = injector.inject_into_system_message(optimized_messages)
 
             if self.config.ccr_inject_tool:
-                from headroom.proxy.helpers import apply_session_sticky_ccr_tool
+                from headroom.proxy.helpers import (
+                    apply_session_sticky_ccr_tool,
+                    has_new_ccr_markers,
+                )
 
+                # #1850: markers replayed from overlay_cached_prefix are
+                # historical; only markers NEW this turn should drive injection,
+                # else we re-inject the tool every frozen turn and bust the
+                # *tools* cache segment (undoing the overlay's messages-prefix
+                # cache-safety).
+                has_new_compressed_content = has_new_ccr_markers(
+                    current_detected_hashes=injector.detected_hashes,
+                    previous_forwarded_messages=openai_prefix_tracker.get_last_forwarded_messages(),
+                    provider="openai",
+                )
                 tools, ccr_tool_injected = apply_session_sticky_ccr_tool(
                     provider="openai",
                     session_id=openai_session_id,
                     request_id=request_id,
                     existing_tools=tools,
-                    has_compressed_content_this_turn=injector.has_compressed_content,
+                    has_compressed_content_this_turn=has_new_compressed_content,
                 )
                 if ccr_tool_injected:
                     logger.debug(
@@ -1752,7 +2839,7 @@ class OpenAIHandlerMixin:
                 tools = remembered_event.tools
 
         body["messages"] = optimized_messages
-        if tools is not None:
+        if tools or _original_tools is not None:
             body["tools"] = tools
 
         presend_event = self.pipeline_extensions.emit(
@@ -1764,7 +2851,7 @@ class OpenAIHandlerMixin:
             messages=optimized_messages,
             tools=tools,
             headers=headers,
-            metadata={"path": "/v1/chat/completions", "stream": stream},
+            metadata={"path": handler_path, "stream": stream},
         )
         if presend_event.messages is not None:
             optimized_messages = presend_event.messages
@@ -1776,6 +2863,61 @@ class OpenAIHandlerMixin:
             headers = presend_event.headers
         optimized_tokens = tokenizer.count_messages(body["messages"])
         tokens_saved = original_tokens - optimized_tokens
+
+        # Turn hooks (opt-in extensions): a registered hook may rewrite the
+        # outbound tools/messages before we send. Buffered requests only — a
+        # streamed turn can't be re-driven to resolve whatever the model asks to
+        # load. Gated on the registry so it is a no-op when none are registered;
+        # the net tool-schema token delta is recorded so it shows up as a saving.
+        from headroom.proxy.turn_hooks import (
+            TurnContext,
+            registered_turn_hooks,
+            run_request_hooks,
+        )
+
+        if registered_turn_hooks() and not stream:
+            _th_tools_before = body.get("tools")
+            _th_tok_before = (
+                tokenizer.count_text(json.dumps(_th_tools_before, default=str))
+                if _th_tools_before
+                else 0
+            )
+            _th_ctx = TurnContext(
+                provider="openai",
+                model=str(model),
+                messages=body["messages"],
+                tools=_th_tools_before,
+                config=self.config,
+            )
+            run_request_hooks(_th_ctx)
+            # A hook may either replace ctx.messages/ctx.tools or mutate them in
+            # place (the contract allows both). Use object identity only to decide
+            # whether body needs reassignment; measure the saving from the FINAL
+            # tools object regardless, so an in-place shrink is still counted.
+            if _th_ctx.messages is not body["messages"]:
+                optimized_messages = _th_ctx.messages
+                body["messages"] = optimized_messages
+            if _th_ctx.tools is not _th_tools_before:
+                tools = _th_ctx.tools
+                body["tools"] = tools
+            _th_tok_after = (
+                tokenizer.count_text(json.dumps(_th_ctx.tools, default=str)) if _th_ctx.tools else 0
+            )
+            _th_saved = max(0, _th_tok_before - _th_tok_after)
+            if _th_saved > 0:
+                tags["turn_hook_tools_saved_tokens"] = (
+                    int(tags.get("turn_hook_tools_saved_tokens", 0) or 0) + _th_saved
+                )
+                transforms_applied.append(f"turn_hook:tools:{_th_saved}tok")
+
+        # Compatibility shim: GPT-5 / o-series chat models REJECT the legacy
+        # `max_tokens` ("Unsupported parameter … Use 'max_completion_tokens'
+        # instead"); gpt-4o/4.1 accept `max_completion_tokens` too. openai-
+        # compatible clients (opencode, older SDKs) still send `max_tokens`, so
+        # translate it here — the proxy already owns the outbound body — and
+        # those requests work unchanged. No-op when the caller already set
+        # `max_completion_tokens`.
+        _normalize_openai_max_tokens(body)
 
         # Route through LiteLLM/any-llm backend if configured
         if self.anthropic_backend is not None:
@@ -1789,7 +2931,7 @@ class OpenAIHandlerMixin:
                         model=model,
                         messages=body["messages"],
                         tools=tools,
-                        metadata={"path": "/v1/chat/completions", "stream": True},
+                        metadata={"path": handler_path, "stream": True},
                     )
                     # Streaming: use stream_openai_message() → SSE events
                     return await self._stream_openai_via_backend(
@@ -1824,7 +2966,7 @@ class OpenAIHandlerMixin:
                         tools=tools,
                         response=backend_response.body,
                         metadata={
-                            "path": "/v1/chat/completions",
+                            "path": handler_path,
                             "stream": False,
                             "status_code": backend_response.status_code,
                         },
@@ -1837,7 +2979,7 @@ class OpenAIHandlerMixin:
                         model=model,
                         response=backend_response.body,
                         metadata={
-                            "path": "/v1/chat/completions",
+                            "path": handler_path,
                             "stream": False,
                             "status_code": backend_response.status_code,
                         },
@@ -1918,6 +3060,25 @@ class OpenAIHandlerMixin:
                                 api_call_fn,
                                 provider="openai",
                             )
+                            # Turn hooks (opt-in extensions) may inspect the turn
+                            # or re-drive the model before we hand back the
+                            # response. Inert when no hook is registered.
+                            from headroom.proxy.turn_hooks import (
+                                TurnContext,
+                                run_response_hooks,
+                            )
+
+                            final_resp_json = await run_response_hooks(
+                                TurnContext(
+                                    provider="openai",
+                                    model=str(model),
+                                    messages=optimized_messages,
+                                    tools=tools,
+                                    config=self.config,
+                                ),
+                                final_resp_json,
+                                api_call_fn,
+                            )
                             backend_response.body = final_resp_json
                             logger.info(
                                 f"[{request_id}] CCR: Retrieval handled "
@@ -1954,14 +3115,21 @@ class OpenAIHandlerMixin:
                         cache_read_tokens = prompt_details.get("cached_tokens", 0) or 0
 
                     # Bedrock reports cache creation directly. Only infer
-                    # when no explicit count is available.
+                    # when no explicit count is available. Skip inference
+                    # entirely when upstream omitted prompt_tokens.
                     if cache_creation_input_tokens > 0:
                         cache_write_tokens = cache_creation_input_tokens
-                    else:
+                    elif "prompt_tokens" in usage:
                         cache_write_tokens = _infer_openai_cache_write_tokens(
                             total_input_tokens,
                             cache_read_tokens,
                         )
+                    else:
+                        cache_write_tokens = 0
+
+                    uncached_input_tokens = max(
+                        0, total_input_tokens - cache_read_tokens - cache_write_tokens
+                    )
 
                     openai_prefix_tracker.update_from_response(
                         cache_read_tokens=cache_read_tokens,
@@ -1979,6 +3147,9 @@ class OpenAIHandlerMixin:
                             output_tokens=output_tokens,
                             tokens_saved=tokens_saved,
                             attempted_input_tokens=total_input_tokens + tokens_saved,
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                            uncached_input_tokens=uncached_input_tokens,
                             total_latency_ms=total_latency,
                             overhead_ms=optimization_latency,
                             pipeline_timing=pipeline_timing,
@@ -2017,7 +3188,11 @@ class OpenAIHandlerMixin:
                 )
 
         # Direct OpenAI API (no backend configured)
-        url = build_copilot_upstream_url(self.OPENAI_API_URL, "/v1/chat/completions")
+        url = build_copilot_upstream_url(
+            upstream_base_url or self.OPENAI_API_URL,
+            handler_path,
+        )
+        url = _append_request_query(url, request.url.query)
 
         try:
             if stream:
@@ -2036,7 +3211,7 @@ class OpenAIHandlerMixin:
                     model=model,
                     messages=body["messages"],
                     tools=tools,
-                    metadata={"path": "/v1/chat/completions", "stream": True},
+                    metadata={"path": handler_path, "stream": True},
                 )
                 return await self._stream_response(
                     url,
@@ -2053,10 +3228,59 @@ class OpenAIHandlerMixin:
                     optimization_latency,
                     pipeline_timing=pipeline_timing,
                     prefix_tracker=openai_prefix_tracker,
+                    outcome_provider=openai_chat_outcome_provider,
                 )
             else:
                 headers = await apply_copilot_api_auth(headers, url=url)
                 response = await self._retry_request("POST", url, headers, body)
+
+                # Turn hooks: a registered extension may re-drive this turn
+                # (e.g. resolve a tool the model asked to load) before we treat
+                # the response as final. Buffered path only; no-op when no hook
+                # is registered.
+                from headroom.proxy.turn_hooks import (
+                    TurnContext as _TurnContext,
+                )
+                from headroom.proxy.turn_hooks import (
+                    registered_turn_hooks as _registered_turn_hooks,
+                )
+                from headroom.proxy.turn_hooks import (
+                    run_response_hooks,
+                )
+
+                if _registered_turn_hooks() and response.status_code == 200:
+                    try:
+                        _hook_resp_json = response.json()
+                    except (ValueError, json.JSONDecodeError):
+                        _hook_resp_json = None
+                    if isinstance(_hook_resp_json, dict):
+                        _hook_ctx = _TurnContext(
+                            provider="openai",
+                            model=str(model),
+                            messages=body["messages"],
+                            tools=body.get("tools"),
+                            config=self.config,
+                        )
+
+                        async def _hook_call_model(_msgs):
+                            body["messages"] = _msgs
+                            _r = await self._retry_request("POST", url, headers, body)
+                            return _r.json()
+
+                        _hook_final = await run_response_hooks(
+                            _hook_ctx, _hook_resp_json, _hook_call_model
+                        )
+                        if _hook_final is not _hook_resp_json:
+                            response = httpx.Response(
+                                status_code=200,
+                                headers={
+                                    k: v
+                                    for k, v in response.headers.items()
+                                    if k.lower() not in ("content-encoding", "content-length")
+                                },
+                                content=json.dumps(_hook_final).encode(),
+                            )
+
                 self.pipeline_extensions.emit(
                     PipelineStage.POST_SEND,
                     operation="proxy.request",
@@ -2067,7 +3291,7 @@ class OpenAIHandlerMixin:
                     tools=tools,
                     response=response,
                     metadata={
-                        "path": "/v1/chat/completions",
+                        "path": handler_path,
                         "stream": False,
                         "status_code": response.status_code,
                     },
@@ -2080,7 +3304,7 @@ class OpenAIHandlerMixin:
                     model=model,
                     response=response,
                     metadata={
-                        "path": "/v1/chat/completions",
+                        "path": handler_path,
                         "stream": False,
                         "status_code": response.status_code,
                     },
@@ -2111,57 +3335,75 @@ class OpenAIHandlerMixin:
                         f"stream={stream}"
                     )
 
-                    try:
-                        from headroom import paths as _hr_paths
+                    # Diagnostic dump — OFF by default (can contain cleartext
+                    # prompt/tool/system content). Opt in via HEADROOM_DEBUG_DUMP
+                    # (=1 redacted, =full with content); never in stateless mode.
+                    dump_mode = _debug_dump_mode(self.config)
+                    if dump_mode != "off":
+                        try:
+                            from headroom import paths as _hr_paths
 
-                        debug_dir = _hr_paths.debug_400_dir()
-                        debug_dir.mkdir(parents=True, exist_ok=True)
-                        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        debug_file = debug_dir / f"{ts}_{request_id}.json"
+                            debug_dir = _hr_paths.debug_400_dir()
+                            debug_dir.mkdir(parents=True, exist_ok=True)
+                            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                            debug_file = debug_dir / f"{ts}_{request_id}.json"
 
-                        safe_headers = {}
-                        for k, v in headers.items():
-                            if k.lower() in ("x-api-key", "authorization"):
-                                safe_headers[k] = v[:12] + "..." if v else ""
-                            else:
-                                safe_headers[k] = v
+                            safe_headers = {}
+                            for k, v in headers.items():
+                                if k.lower() in ("x-api-key", "authorization"):
+                                    safe_headers[k] = v[:12] + "..." if v else ""
+                                else:
+                                    safe_headers[k] = v
 
-                        debug_payload = {
-                            "request_id": request_id,
-                            "timestamp": datetime.now().isoformat(),
-                            "status_code": response.status_code,
-                            "error_response": err_body,
-                            "model": model,
-                            "stream": stream,
-                            "headers": safe_headers,
-                            "compression": {
-                                "was_compressed": bool(transforms_applied),
-                                "transforms": transforms_applied,
-                                "original_tokens": original_tokens,
-                                "optimized_tokens": optimized_tokens,
-                                "tokens_saved": tokens_saved,
-                                "compression_failed": _compression_failed,
-                            },
-                            "tools_sent": body.get("tools"),
-                            "tool_count": len(body.get("tools") or []),
-                            "original_tool_count": len(_original_tools or []),
-                            "messages_sent": body.get("messages"),
-                            "message_count": len(body.get("messages", [])),
-                            "original_messages": (
+                            redact = dump_mode == "redacted"
+                            messages_sent = body.get("messages")
+                            original_dump: Any = (
                                 original_messages
                                 if original_messages is not body.get("messages")
                                 else "__same_as_sent__"
-                            ),
-                            "original_message_count": len(original_messages),
-                            "system_prompt": body.get("system"),
-                        }
+                            )
+                            tools_sent = body.get("tools")
+                            system_prompt = body.get("system")
+                            if redact:
+                                messages_sent = _redact_debug_value(messages_sent)
+                                if original_dump != "__same_as_sent__":
+                                    original_dump = _redact_debug_value(original_dump)
+                                tools_sent = _redact_debug_value(tools_sent)
+                                system_prompt = _redact_debug_value(system_prompt)
 
-                        with open(debug_file, "w") as f:
-                            json.dump(debug_payload, f, indent=2, default=str)
+                            debug_payload = {
+                                "request_id": request_id,
+                                "timestamp": datetime.now().isoformat(),
+                                "dump_mode": dump_mode,
+                                "status_code": response.status_code,
+                                "error_response": err_body,
+                                "model": model,
+                                "stream": stream,
+                                "headers": safe_headers,
+                                "compression": {
+                                    "was_compressed": bool(transforms_applied),
+                                    "transforms": transforms_applied,
+                                    "original_tokens": original_tokens,
+                                    "optimized_tokens": optimized_tokens,
+                                    "tokens_saved": tokens_saved,
+                                    "compression_failed": _compression_failed,
+                                },
+                                "tools_sent": tools_sent,
+                                "tool_count": len(body.get("tools") or []),
+                                "original_tool_count": len(_original_tools or []),
+                                "messages_sent": messages_sent,
+                                "message_count": len(body.get("messages", [])),
+                                "original_messages": original_dump,
+                                "original_message_count": len(original_messages),
+                                "system_prompt": system_prompt,
+                            }
 
-                        logger.warning(f"[{request_id}] Full debug dump: {debug_file}")
-                    except Exception as dump_err:
-                        logger.error(f"[{request_id}] Failed to write debug dump: {dump_err}")
+                            with open(debug_file, "w") as f:
+                                json.dump(debug_payload, f, indent=2, default=str)
+
+                            logger.warning(f"[{request_id}] Debug dump ({dump_mode}): {debug_file}")
+                        except Exception as dump_err:
+                            logger.error(f"[{request_id}] Failed to write debug dump: {dump_err}")
 
                 total_latency = (time.time() - start_time) * 1000
 
@@ -2197,6 +3439,8 @@ class OpenAIHandlerMixin:
                 # OpenAI has no write penalty — uncached = total - cached
                 uncached_input_tokens = max(0, total_input_tokens - cache_read_tokens)
 
+                # (record_tokens clamps negative savings to 0 universally — the
+                # forwarded request is never larger than the original.)
                 if self.cost_tracker:
                     self.cost_tracker.record_tokens(
                         model,
@@ -2258,6 +3502,7 @@ class OpenAIHandlerMixin:
                         response.content,
                         dict(response.headers),
                         tokens_saved,
+                        **cache_key_fields,
                     )
 
                 # Capture Codex rate-limit window data from response headers
@@ -2285,8 +3530,9 @@ class OpenAIHandlerMixin:
                 await self._record_request_outcome(
                     RequestOutcome(
                         request_id=request_id,
-                        provider="openai",
+                        provider=openai_chat_outcome_provider,
                         model=model,
+                        status_code=response.status_code,
                         original_tokens=original_tokens,
                         optimized_tokens=total_input_tokens,
                         output_tokens=output_tokens,
@@ -2317,9 +3563,7 @@ class OpenAIHandlerMixin:
                     )
 
                 # Remove compression headers since httpx already decompressed the response
-                response_headers = dict(response.headers)
-                response_headers.pop("content-encoding", None)
-                response_headers.pop("content-length", None)  # Length changed after decompression
+                response_headers = _sanitize_forwarded_response_headers(response.headers)
 
                 # Inject Headroom compression metrics (for SaaS metering)
                 response_headers["x-headroom-tokens-before"] = str(original_tokens)
@@ -2327,7 +3571,9 @@ class OpenAIHandlerMixin:
                 response_headers["x-headroom-tokens-saved"] = str(tokens_saved)
                 response_headers["x-headroom-model"] = model
                 if transforms_applied:
-                    response_headers["x-headroom-transforms"] = ",".join(transforms_applied)
+                    response_headers["x-headroom-transforms"] = ",".join(
+                        header_safe_transforms(transforms_applied)
+                    )
                 if cache_read_tokens > 0:
                     response_headers["x-headroom-cached"] = "true"
                 if _compression_failed:
@@ -2339,7 +3585,7 @@ class OpenAIHandlerMixin:
                     headers=response_headers,
                 )
         except Exception as e:
-            await self.metrics.record_failed(provider="openai")
+            await self.metrics.record_failed(provider=openai_chat_outcome_provider)
             # Log full error details internally for debugging
             logger.error(f"[{request_id}] OpenAI request failed: {type(e).__name__}: {e}")
             # Return sanitized error message to client (don't expose internal details)
@@ -2368,11 +3614,12 @@ class OpenAIHandlerMixin:
         - Built-in tools: web_search, file_search, code_interpreter
         """
         from fastapi import HTTPException
-        from fastapi.responses import JSONResponse, Response
+        from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+        from headroom.proxy.body_forwarding import BodyMutationTracker
         from headroom.proxy.helpers import (
             MAX_REQUEST_BODY_SIZE,
-            _read_request_json,
+            read_request_json_with_bytes,
         )
         from headroom.tokenizers import get_tokenizer
         from headroom.utils import extract_user_query
@@ -2402,9 +3649,13 @@ class OpenAIHandlerMixin:
                 },
             )
 
-        # Parse request
+        # Parse request. Keep the original (post-content-decoding) bytes so a
+        # request we never mutate is forwarded byte-for-byte instead of being
+        # canonically re-serialized. Codex Desktop posts whose body differs
+        # from our re-serialization are rejected upstream with HTTP 400
+        # (#1542); byte-faithful passthrough avoids that.
         try:
-            body = await _read_request_json(request)
+            body, original_body_bytes = await read_request_json_with_bytes(request)
         except (json.JSONDecodeError, ValueError) as e:
             return JSONResponse(
                 status_code=400,
@@ -2419,6 +3670,7 @@ class OpenAIHandlerMixin:
 
         model = body.get("model", "unknown")
         stream = body.get("stream", False)
+        body_mutation_tracker = BodyMutationTracker()
         _bypass = self._headroom_bypass_enabled(request.headers)
         if _bypass:
             logger.info(
@@ -2459,10 +3711,19 @@ class OpenAIHandlerMixin:
         headers = dict(request.headers.items())
         headers.pop("host", None)
         headers.pop("content-length", None)
+        # The parsed request body has already been content-decoded. Remove
+        # entity headers that described the client-to-proxy wire body.
+        headers.pop("content-encoding", None)
+        headers.pop("transfer-encoding", None)
         # Strip accept-encoding so httpx negotiates its own encoding.
         # Cloudflare Workers forward "br, zstd" which OpenAI may honor;
         # if httpx lacks brotli support the response body is undecipherable → 502.
         headers.pop("accept-encoding", None)
+        # Strip content-encoding: read_request_json_with_bytes already decoded
+        # the inbound body (zstd/gzip/deflate/br), so the bytes we forward are
+        # plain. Leaving a stale content-encoding header makes the upstream try
+        # to decompress already-decoded JSON and reject it with HTTP 400 (#1542).
+        headers.pop("content-encoding", None)
         tags = extract_tags(headers)
         client = classify_client(headers)
         # PR-A5 (P5-49): strip internal x-headroom-* from upstream-bound
@@ -2472,6 +3733,14 @@ class OpenAIHandlerMixin:
 
         _pre_strip_count_resp = sum(1 for k in headers if k.lower().startswith("x-headroom-"))
         headers = _strip_internal_headers(headers)
+        # Mirror the WS handler: never forward Codex's client-only lite header
+        # upstream. OpenAI rejects newer Codex models when it leaks, and the HTTP
+        # POST path (unlike the WS path) otherwise forwards request headers verbatim.
+        headers = {
+            key: value
+            for key, value in headers.items()
+            if key.lower() != _CODEX_RESPONSES_LITE_HEADER
+        }
         log_outbound_headers(
             forwarder="openai_responses",
             stripped_count=_pre_strip_count_resp,
@@ -2645,6 +3914,7 @@ class OpenAIHandlerMixin:
                                     if current_input
                                     else memory_context
                                 )
+                                body_mutation_tracker.mark_mutated("responses_memory_context")
                                 log_memory_injection(
                                     request_id=request_id,
                                     session_id=None,
@@ -2658,6 +3928,7 @@ class OpenAIHandlerMixin:
                                 )
                                 if bytes_appended > 0:
                                     body["input"] = new_input
+                                    body_mutation_tracker.mark_mutated("responses_memory_context")
                                     log_memory_injection(
                                         request_id=request_id,
                                         session_id=None,
@@ -2722,7 +3993,17 @@ class OpenAIHandlerMixin:
                 )
                 if mem_tools_injected:
                     body["tools"] = resp_tools
+                    body_mutation_tracker.mark_mutated("responses_memory_tools")
                     logger.info(f"[{request_id}] Memory: Injected memory tools (openai/responses)")
+
+                    if _ensure_responses_store_for_memory_tools(
+                        body,
+                        memory_tools_injected=True,
+                    ):
+                        body_mutation_tracker.mark_mutated("responses_memory_store")
+                        logger.info(
+                            f"[{request_id}] Memory: forced store=true for Responses memory tool continuation"
+                        )
             except Exception as e:
                 logger.warning(f"[{request_id}] Memory injection failed (responses): {e}")
         elif self.memory_handler and memory_user_id and _bypass:
@@ -2740,13 +4021,25 @@ class OpenAIHandlerMixin:
             )
 
         headers, is_chatgpt_auth = _resolve_codex_routing_headers(headers)
+        if is_chatgpt_auth:
+            client = "codex"
 
         # Route to correct endpoint based on auth mode.
         # ChatGPT session auth (codex login) uses chatgpt.com, not api.openai.com.
         if is_chatgpt_auth:
             url = "https://chatgpt.com/backend-api/codex/responses"
         else:
-            url = build_copilot_upstream_url(self.OPENAI_API_URL, "/v1/responses")
+            upstream_base_url = _resolve_openai_upstream_base(request.headers)
+            handler_path = (
+                _resolve_openai_handler_path(request.headers, handler_path=_OPENAI_RESPONSES_PATH)
+                if upstream_base_url is not None
+                else "/v1/responses"
+            )
+            url = build_copilot_upstream_url(
+                upstream_base_url or self.OPENAI_API_URL,
+                handler_path,
+            )
+            url = _append_request_query(url, request.url.query)
 
         # The standalone Rust proxy has native /v1/responses item handling,
         # but the default CLI runtime is this Python proxy. Compress the
@@ -2773,6 +4066,7 @@ class OpenAIHandlerMixin:
                 )
                 attempted_input_tokens = int(_attempted_tokens)
                 if _modified:
+                    body_mutation_tracker.mark_mutated("responses_compression")
                     tokens_saved = int(_tokens_saved)
                     optimized_tokens = max(0, original_tokens - tokens_saved)
                     transforms_applied = [*_transforms, *list(transforms_applied)]
@@ -2811,7 +4105,11 @@ class OpenAIHandlerMixin:
                     decide_compression_failure_action,
                 )
 
-                _http_action = decide_compression_failure_action(_e, _http_body_bytes)
+                _http_action = decide_compression_failure_action(
+                    _e,
+                    _http_body_bytes,
+                    client=client,
+                )
                 if _http_action.refuse:
                     logger.error(
                         "[%s] /v1/responses REFUSING to forward request "
@@ -2839,27 +4137,92 @@ class OpenAIHandlerMixin:
                         },
                     ) from _e
 
-        capture_codex_wire_debug(
-            "http_upstream_request",
-            request_id=request_id,
-            transport="http",
-            direction="headroom_to_upstream",
-            method="POST",
-            url=url,
-            headers=headers,
-            body=body,
-            metadata={
-                "path": request.url.path,
-                "stream": stream,
-                "auth_mode": auth_mode.value,
-                "is_chatgpt_auth": is_chatgpt_auth,
-                "tokens_saved": tokens_saved,
-                "transforms_applied": transforms_applied,
-            },
+        if not _bypass:
+            _http_conversation_key = request.headers.get("x-headroom-session-id")
+            _shape_result = _shape_openai_responses_for_output(
+                body,
+                input_tokens=original_tokens,
+                model=str(model or ""),
+                conversation_key=(
+                    f"header:x-headroom-session-id:{_http_conversation_key}"
+                    if _http_conversation_key
+                    else None
+                ),
+            )
+            _append_unique_transforms(transforms_applied, _shape_result.labels)
+            if _shape_result.changed:
+                body_mutation_tracker.mark_mutated("responses_output_shaping")
+                logger.info(
+                    "[%s] /v1/responses output shaping labels=%s",
+                    request_id,
+                    _shape_result.labels,
+                )
+
+            capture_codex_wire_debug(
+                "http_upstream_request",
+                request_id=request_id,
+                transport="http",
+                direction="headroom_to_upstream",
+                method="POST",
+                url=url,
+                headers=headers,
+                body=body,
+                metadata={
+                    "path": request.url.path,
+                    "stream": stream,
+                    "auth_mode": auth_mode.value,
+                    "is_chatgpt_auth": is_chatgpt_auth,
+                    "tokens_saved": tokens_saved,
+                    "transforms_applied": transforms_applied,
+                },
+            )
+
+        # Waste-signal detection for the Responses path (#820). The transform
+        # pipeline never runs here (compression goes through CompressionUnits),
+        # so parse a telemetry-only message conversion directly, behind the
+        # same >100 saved-token gate as TransformPipeline.apply.
+        waste_signals_dict: dict[str, int] | None = None
+        if tokens_saved > 100:
+            try:
+                from headroom.parser import parse_messages
+
+                _, _, _waste = parse_messages(
+                    _responses_input_to_waste_messages(instructions, input_data),
+                    tokenizer,
+                )
+                if _waste.total() > 0:
+                    waste_signals_dict = _waste.to_dict()
+            except Exception:
+                pass
+
+        # CCR: a stream:true request whose tool list carries headroom_retrieve
+        # can't be intercepted mid-SSE-stream without full event-level
+        # splicing (#1877 proposals B/C, out of scope here). Instead, force
+        # a buffered stream:false upstream call so retrieval can be resolved
+        # server-side, then reconstruct a minimal SSE stream for the client.
+        # Mirrors AnthropicHandler's buffered_stream_ccr decision.
+        _ccr_response_handler = getattr(self, "ccr_response_handler", None)
+        _ccr_handler_config = getattr(_ccr_response_handler, "config", None)
+        _ccr_response_handler_enabled = bool(
+            _ccr_response_handler and getattr(_ccr_handler_config, "enabled", True)
         )
+        buffered_stream_ccr = bool(
+            stream
+            and _ccr_response_handler_enabled
+            and _has_headroom_retrieve_tool_responses(body.get("tools"))
+        )
+        if buffered_stream_ccr:
+            if body.get("stream") is not False:
+                body["stream"] = False
+                body_mutation_tracker.mark_mutated("ccr_streaming_retrieve_buffered_non_stream")
+            logger.info(
+                f"[{request_id}] CCR: stream:true /v1/responses request has "
+                "headroom_retrieve available; using buffered stream:false "
+                "upstream request for server-side retrieval handling"
+            )
 
         try:
-            if stream:
+            if stream and not buffered_stream_ccr:
                 # Streaming for Responses API uses semantic events
                 return await self._stream_response(
                     url,
@@ -2876,10 +4239,25 @@ class OpenAIHandlerMixin:
                     optimization_latency,
                     memory_user_id=memory_user_id,
                     memory_request_ctx=memory_request_ctx,
+                    original_body_bytes=original_body_bytes,
+                    body_mutated=body_mutation_tracker.mutated,
+                    mutation_reasons=body_mutation_tracker.reasons,
+                    waste_signals=waste_signals_dict,
                 )
             else:
                 headers = await apply_copilot_api_auth(headers, url=url)
-                response = await self._retry_request("POST", url, headers, body)
+                response = await self._retry_request(
+                    "POST",
+                    url,
+                    headers,
+                    body,
+                    original_body_bytes=original_body_bytes,
+                    body_mutated=body_mutation_tracker.mutated,
+                    mutation_reasons=body_mutation_tracker.reasons,
+                    request_id=request_id,
+                    forwarder_name="openai_responses",
+                    path_for_log=url,
+                )
                 _response_body_for_debug: Any = None
                 _response_raw_for_debug: str | None = None
                 try:
@@ -2929,6 +4307,106 @@ class OpenAIHandlerMixin:
                     logger.debug(
                         f"[{request_id}] Failed to extract cached tokens from OpenAI passthrough response: {e}"
                     )
+
+                # CCR Response Handling: intercept headroom_retrieve tool
+                # calls server-side so a Responses API function_call the
+                # downstream caller can't resolve (e.g. Strands, or a
+                # buffered-stream request) never reaches the client. Mirrors
+                # the chat-completions backend-path block (handle_openai_chat
+                # ~2775-2848), adapted for the Responses API's flat
+                # function_call / output[] shape instead of Messages API
+                # tool_calls. Runs before memory tool handling below so a
+                # retrieve call never gets treated as an unresolved tool_call
+                # by the memory-tool branch.
+                if (
+                    _ccr_response_handler
+                    and resp_json
+                    and response.status_code == 200
+                    and _ccr_response_handler.has_ccr_tool_calls(resp_json, "openai_responses")
+                ):
+                    logger.info(
+                        f"[{request_id}] CCR: Detected retrieval tool call (responses), handling..."
+                    )
+
+                    async def api_call_fn(
+                        items: list[dict[str, Any]],
+                        tls: list[dict[str, Any]] | None,
+                    ) -> dict[str, Any]:
+                        continuation_body = {**body, "input": items}
+                        if tls is not None:
+                            continuation_body["tools"] = tls
+                        # Fresh stateless continuation: resend the full
+                        # item history rather than chaining through
+                        # previous_response_id, matching how
+                        # CCRResponseHandler accumulates `current_messages`
+                        # for every other provider. `body["stream"]` is
+                        # left as-is: for a buffered_stream_ccr request it
+                        # was already forced False above, and continuations
+                        # must stay non-streaming so this handler (not
+                        # `_stream_response`) can parse the JSON reply.
+                        continuation_body.pop("previous_response_id", None)
+                        continuation_body["stream"] = False
+
+                        continuation_headers = {
+                            k: v
+                            for k, v in headers.items()
+                            if k.lower()
+                            not in (
+                                "content-encoding",
+                                "transfer-encoding",
+                                "accept-encoding",
+                                "content-length",
+                            )
+                        }
+                        logger.info(
+                            f"[{request_id}] CCR: Issuing Responses continuation "
+                            f"({len(items)} input items)"
+                        )
+                        cont_response = await self._retry_request(
+                            "POST",
+                            url,
+                            continuation_headers,
+                            continuation_body,
+                            request_id=request_id,
+                            forwarder_name="openai_responses_ccr_continuation",
+                            path_for_log=url,
+                        )
+                        return cont_response.json()
+
+                    try:
+                        final_resp_json = await _ccr_response_handler.handle_response(
+                            resp_json,
+                            _responses_input_to_items(body.get("input")),
+                            body.get("tools"),
+                            api_call_fn,
+                            provider="openai_responses",
+                        )
+                        resp_json = final_resp_json
+                        # Remove encoding headers since content is now
+                        # uncompressed JSON we synthesized.
+                        ccr_response_headers = {
+                            k: v
+                            for k, v in response.headers.items()
+                            if k.lower() not in ("content-encoding", "content-length")
+                        }
+                        response = httpx.Response(
+                            status_code=200,
+                            content=json.dumps(final_resp_json).encode(),
+                            headers=ccr_response_headers,
+                        )
+                        logger.info(
+                            f"[{request_id}] CCR: Retrieval handled successfully (responses)"
+                        )
+                    except Exception as e:
+                        logger.error(
+                            f"[{request_id}] CCR: Response handling failed (responses): {e}"
+                        )
+                        # NO SILENT FALLBACK: re-raise so the client sees a
+                        # clear failure instead of an unresolved tool_call
+                        # it can't act on. Matches the OpenAI backend-path
+                        # block in handle_openai_chat; see
+                        # feedback_no_silent_fallbacks.
+                        raise
 
                 # Memory: handle memory tool calls in Responses API response
                 if (
@@ -3011,6 +4489,7 @@ class OpenAIHandlerMixin:
                         cache_read_tokens,
                     )
                     uncached_input_tokens = max(0, total_input_tokens - cache_read_tokens)
+                    # (record_tokens clamps negative savings to 0 universally.)
                     self.cost_tracker.record_tokens(
                         model,
                         tokens_saved,
@@ -3052,6 +4531,7 @@ class OpenAIHandlerMixin:
                         request_id=request_id,
                         provider="openai",
                         model=model,
+                        status_code=response.status_code,
                         original_tokens=effective_original_tokens,
                         optimized_tokens=effective_optimized_tokens,
                         output_tokens=output_tokens,
@@ -3063,6 +4543,7 @@ class OpenAIHandlerMixin:
                         total_latency_ms=total_latency,
                         overhead_ms=optimization_latency,
                         transforms_applied=tuple(transforms_applied),
+                        waste_signals=waste_signals_dict,
                         num_messages=len(messages) if isinstance(messages, list) else 0,
                         tags=_resp_log_tags,
                         turn_id=compute_turn_id(model, body.get("instructions"), messages),
@@ -3083,9 +4564,53 @@ class OpenAIHandlerMixin:
                 get_codex_rate_limit_state().update_from_headers(dict(response.headers))
 
                 # Remove compression headers
-                response_headers = dict(response.headers)
-                response_headers.pop("content-encoding", None)
-                response_headers.pop("content-length", None)
+                response_headers = _sanitize_forwarded_response_headers(response.headers)
+
+                if buffered_stream_ccr and response.status_code == 200 and resp_json:
+                    sse_headers = {
+                        k: v
+                        for k, v in response_headers.items()
+                        if k.lower() not in ("content-length", "content-type")
+                    }
+                    if _ccr_response_handler and _ccr_response_handler.has_ccr_tool_calls(
+                        resp_json, "openai_responses"
+                    ):
+                        # Handling above didn't fully resolve the retrieve
+                        # call (e.g. max rounds hit, or it was mixed with a
+                        # non-CCR tool call). Fail closed rather than stream
+                        # a response the client can't act on — matches the
+                        # Anthropic buffered path's residual-CCR guard.
+                        logger.warning(
+                            f"[{request_id}] CCR: Buffered streaming Responses "
+                            "reply still contains headroom_retrieve after "
+                            "handling; failing closed"
+                        )
+
+                        async def _residual_ccr_error_sse():
+                            error_event = {
+                                "type": "error",
+                                "error": {
+                                    "message": "Unable to safely complete streamed CCR retrieval.",
+                                },
+                            }
+                            yield f"event: error\ndata: {json.dumps(error_event)}\n\n".encode()
+
+                        return StreamingResponse(
+                            _residual_ccr_error_sse(),
+                            media_type="text/event-stream",
+                            headers=sse_headers,
+                            status_code=502,
+                        )
+
+                    async def _buffered_ccr_sse():
+                        for event in _openai_responses_to_sse(resp_json):
+                            yield event
+
+                    return StreamingResponse(
+                        _buffered_ccr_sse(),
+                        media_type="text/event-stream",
+                        headers=sse_headers,
+                    )
 
                 return Response(
                     content=response.content,
@@ -3145,14 +4670,32 @@ class OpenAIHandlerMixin:
 
         # Forward client headers to upstream, adding required OpenAI-Beta header
         ws_headers = dict(websocket.headers)
-        # Identify the WS harness before downstream auth/header rewrites.
-        # Captured in closure so per-turn RequestOutcome can stamp it.
-        client = classify_client(ws_headers)
         _ws_url_obj = getattr(websocket, "url", None)
         _ws_url = str(_ws_url_obj) if _ws_url_obj is not None else ""
         _ws_path = getattr(_ws_url_obj, "path", "") if _ws_url_obj is not None else ""
         if not _ws_path:
             _ws_path = "/v1/responses"
+        if not _is_allowed_websocket_origin(ws_headers):
+            logger.warning(
+                "event=websocket_origin_not_allowed request_id=%s session_id=%s path=%s origin=%r",
+                request_id,
+                session_id,
+                _ws_path,
+                _header_get(ws_headers, "origin"),
+            )
+            await websocket.close(code=1008, reason="origin not allowed")
+            return
+        # WS sessions bypass the HTTP middleware that stamps X-Client: codex on
+        # the Responses endpoint, so apply the same path-based stamp here before
+        # classify_client runs (parallels server.py / should_stamp_codex_client).
+        if should_stamp_codex_client(_ws_path, ws_headers):
+            ws_headers["x-client"] = "codex"
+        # Identify the WS harness before downstream auth/header rewrites.
+        # Captured in closure so per-turn RequestOutcome can stamp it.
+        client = classify_client(ws_headers)
+        # WS sessions bypass the HTTP middleware, so bind the project here;
+        # per-turn outcome emission inside this task inherits the context.
+        set_current_project(classify_project(ws_headers))
         metrics_for_inbound_ws = getattr(self, "metrics", None)
         if metrics_for_inbound_ws is not None and hasattr(
             metrics_for_inbound_ws, "record_inbound_request"
@@ -3195,38 +4738,6 @@ class OpenAIHandlerMixin:
         raw_protocol = ws_headers.get("sec-websocket-protocol", "")
         if raw_protocol:
             client_subprotocols = [p.strip() for p in raw_protocol.split(",") if p.strip()]
-
-        # Accept client connection with the requested subprotocol
-        async with stage_timer.measure("accept"):
-            if client_subprotocols:
-                await websocket.accept(subprotocol=client_subprotocols[0])
-            else:
-                await websocket.accept()
-
-        # --- Unit 3: register the session as soon as accept succeeds ---
-        client_addr: str | None = None
-        client_info = getattr(websocket, "client", None)
-        if client_info is not None:
-            host = getattr(client_info, "host", None)
-            port = getattr(client_info, "port", None)
-            if host is not None and port is not None:
-                client_addr = f"{host}:{port}"
-            elif host is not None:
-                client_addr = str(host)
-        if ws_sessions is not None:
-            session_handle = WSSessionHandle(
-                session_id=session_id,
-                request_id=request_id,
-                client_addr=client_addr,
-                upstream_url=None,  # set below once upstream_url is computed
-            )
-            ws_sessions.register(session_handle)
-            metrics = getattr(self, "metrics", None)
-            if metrics is not None and hasattr(metrics, "inc_active_ws_sessions"):
-                try:
-                    metrics.inc_active_ws_sessions()
-                except Exception:  # pragma: no cover - defensive
-                    pass
 
         # Forward all client headers except hop-by-hop / per-connection headers.
         # These are WebSocket handshake mechanics that the `websockets` library
@@ -3272,7 +4783,12 @@ class OpenAIHandlerMixin:
         )
 
         upstream_headers, is_chatgpt_auth = _resolve_codex_routing_headers(upstream_headers)
-        _lower_headers = {k.lower(): v for k, v in upstream_headers.items()}
+        # OpenAI rejects newer Codex models when this client-only lite header leaks upstream.
+        upstream_headers = {
+            key: value
+            for key, value in upstream_headers.items()
+            if key.lower() != _CODEX_RESPONSES_LITE_HEADER
+        }
 
         # Build upstream WebSocket URL based on auth mode
         if is_chatgpt_auth:
@@ -3286,6 +4802,12 @@ class OpenAIHandlerMixin:
             base = self.OPENAI_API_URL
             ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
             upstream_url = build_copilot_upstream_url(ws_base, "/v1/responses")
+
+        # Resolve Copilot auth for this upstream FIRST, before any generic
+        # OpenAI-key fallback below -- ensures a real client-supplied Copilot
+        # credential is used/preserved, and Headroom's own credential fetch
+        # only kicks in when the client truly sent none.
+        upstream_headers = await apply_copilot_api_auth(upstream_headers, url=upstream_url)
 
         capture_codex_wire_debug(
             "ws_upstream_handshake",
@@ -3301,10 +4823,6 @@ class OpenAIHandlerMixin:
             },
         )
 
-        # Unit 3: attach the resolved upstream URL to the session handle.
-        if session_handle is not None:
-            session_handle.upstream_url = upstream_url
-
         logger.info(
             "[%s] WS /v1/responses accepted (route=%s, auth_mode=%s, subprotocols=%s)",
             request_id,
@@ -3315,7 +4833,10 @@ class OpenAIHandlerMixin:
 
         # Ensure Authorization header is present — fall back to OPENAI_API_KEY env var.
         # Safety net for clients that don't forward auth headers via WebSocket upgrade.
-        if "authorization" not in _lower_headers:
+        # Resolved AFTER apply_copilot_api_auth (moved earlier, see below) so a
+        # real client-supplied Copilot credential is never mistaken for, or
+        # clobbered by, this unrelated OpenAI-key fallback.
+        if not any(k.lower() == "authorization" for k in upstream_headers):
             api_key = os.environ.get("OPENAI_API_KEY")
             if api_key:
                 upstream_headers["Authorization"] = f"Bearer {api_key}"
@@ -3325,8 +4846,6 @@ class OpenAIHandlerMixin:
                     f"[{request_id}] WS: no Authorization header from client and "
                     f"OPENAI_API_KEY not set — upstream will likely reject"
                 )
-
-        upstream_headers = await apply_copilot_api_auth(upstream_headers, url=upstream_url)
 
         # Ensure the required beta header is present — OpenAI returns 500 without it.
         # PR-A6 (P5-50): use the deterministic `merge_openai_beta` helper
@@ -3404,6 +4923,142 @@ class OpenAIHandlerMixin:
         )
 
         try:
+            # --- Connect to upstream OpenAI WebSocket ---
+            # NOTE: we connect *before* accepting the client. OpenAI delivers the
+            # Codex subscription/rate-limit window only on the upstream WS
+            # handshake response headers, so we must read them here and attach
+            # the x-codex-* subset to the client-facing 101 (below). Once accept()
+            # sends the 101 the headers can no longer be added.
+            logger.info(f"[{request_id}] WS /v1/responses connecting to {upstream_url}")
+
+            # Use ssl=True to let the websockets library handle SSL natively.
+            # Manual ssl.create_default_context() + certifi doesn't load the
+            # Windows system cert store, causing HTTP 500 on wss:// connections.
+            use_ssl: bool | None = True if upstream_url.startswith("wss://") else None
+
+            ws_connected = False
+            ws_connect_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
+            ws_last_err: Exception | None = None
+            _upstream_connect_started = time.perf_counter()
+            _upstream_connect_recorded = False
+            _upstream_first_event_started: float | None = None
+            upstream: Any = None
+
+            for ws_attempt in range(ws_connect_attempts):
+                try:
+                    upstream = await websockets.connect(
+                        upstream_url,
+                        additional_headers=upstream_headers,
+                        subprotocols=(
+                            [websockets.Subprotocol(p) for p in client_subprotocols]
+                            if client_subprotocols and hasattr(websockets, "Subprotocol")
+                            else client_subprotocols or None
+                        ),
+                        ssl=use_ssl,
+                        open_timeout=max(30, self.config.connect_timeout_seconds * 3),
+                        close_timeout=10,
+                        ping_interval=20,
+                        # Image-generation turns go silent for 20-60s while the
+                        # model renders (a single ``image_generation_call`` event,
+                        # then a long quiet gap with no data frames). A 20s pong
+                        # deadline false-kills the still-healthy upstream
+                        # mid-render with ``upstream_error`` before the image
+                        # lands. Keep ``ping_interval`` for NAT keepalive but do
+                        # not tear the session down on a missing pong.
+                        ping_timeout=None,
+                        # The finished image arrives inline as a single base64
+                        # frame that exceeds the websockets default 1 MiB cap,
+                        # raising ``PayloadTooBig`` exactly as the image lands.
+                        # The relay must accept frames as large as the endpoints
+                        # do, so do not cap the upstream payload size.
+                        max_size=None,
+                    )
+                    ws_connected = True
+                    if not _upstream_connect_recorded:
+                        stage_timer.record(
+                            "upstream_connect",
+                            (time.perf_counter() - _upstream_connect_started) * 1000.0,
+                        )
+                        _upstream_connect_recorded = True
+                        _upstream_first_event_started = time.perf_counter()
+                    break
+                except Exception as ws_err:
+                    ws_last_err = ws_err
+                    if ws_attempt >= ws_connect_attempts - 1:
+                        break
+                    delay_with_jitter = jitter_delay_ms(
+                        self.config.retry_base_delay_ms,
+                        self.config.retry_max_delay_ms,
+                        ws_attempt,
+                    )
+                    logger.warning(
+                        f"[{request_id}] WS upstream connect failed "
+                        f"(attempt {ws_attempt + 1}/{ws_connect_attempts}): {ws_err}; "
+                        f"retrying in {delay_with_jitter:.0f}ms"
+                    )
+                    await asyncio.sleep(delay_with_jitter / 1000)
+
+            # Accept the client WS, forwarding OpenAI's x-codex-* subscription
+            # window from the upstream handshake onto the client-facing 101 so
+            # Codex, /stats, and the headroom-desktop gauge can read the live
+            # window. In API-key mode the handshake carries no x-codex-* headers,
+            # so accept_headers stays empty and this behaves exactly as before.
+            accept_headers: list[tuple[bytes, bytes]] = []
+            if ws_connected:
+                _codex_handshake = _extract_codex_handshake_headers(upstream)
+                if _codex_handshake:
+                    accept_headers = [
+                        (name.encode("latin-1"), value.encode("latin-1"))
+                        for name, value in _codex_handshake
+                    ]
+                    # Parity with the HTTP path: also refresh Python /stats state.
+                    from headroom.subscription.codex_rate_limits import (
+                        get_codex_rate_limit_state,
+                    )
+
+                    with contextlib.suppress(Exception):
+                        get_codex_rate_limit_state().update_from_headers(dict(_codex_handshake))
+
+            # Current Codex no longer ships x-codex-* on the handshake, so the
+            # block above is usually a no-op. Pull the live subscription window
+            # from the dedicated usage endpoint instead (throttled, scoped to
+            # ChatGPT-session traffic, fire-and-forget so accept isn't blocked).
+            with contextlib.suppress(Exception):
+                from headroom.subscription.codex_rate_limits import (
+                    maybe_schedule_usage_poll,
+                )
+
+                maybe_schedule_usage_poll(ws_headers)
+            async with stage_timer.measure("accept"):
+                await websocket.accept(
+                    subprotocol=client_subprotocols[0] if client_subprotocols else None,
+                    headers=accept_headers or None,
+                )
+
+            # --- Unit 3: register the session as soon as accept succeeds ---
+            client_addr: str | None = None
+            client_info = getattr(websocket, "client", None)
+            if client_info is not None:
+                host = getattr(client_info, "host", None)
+                port = getattr(client_info, "port", None)
+                if host is not None and port is not None:
+                    client_addr = f"{host}:{port}"
+                elif host is not None:
+                    client_addr = str(host)
+            if ws_sessions is not None:
+                session_handle = WSSessionHandle(
+                    session_id=session_id,
+                    request_id=request_id,
+                    client_addr=client_addr,
+                    upstream_url=upstream_url,
+                )
+                ws_sessions.register(session_handle)
+                metrics = getattr(self, "metrics", None)
+                if metrics is not None and hasattr(metrics, "inc_active_ws_sessions"):
+                    try:
+                        metrics.inc_active_ws_sessions()
+                    except Exception:  # pragma: no cover - defensive
+                        pass
             # Receive the first message from client (the response.create request).
             # Bound the wait with WS_FIRST_FRAME_TIMEOUT_SECONDS so a zombie
             # client that opens the WS but never sends a frame cannot hold a
@@ -3828,6 +5483,7 @@ class OpenAIHandlerMixin:
             # internal errors), but we wrap the call site in try/except
             # anyway so a JSON-shape edge case can never break the WS
             # session.
+            first_frame_rewritten = False
             if self.config.optimize and not _ws_bypass:
                 _first_frame_compression_elapsed_ms = 0.0
                 try:
@@ -3867,6 +5523,9 @@ class OpenAIHandlerMixin:
                                 _inner,
                                 model=_model,
                                 request_id=request_id,
+                                timeout=_codex_ws_compression_timeout_seconds()
+                                if client == "codex"
+                                else COMPRESSION_TIMEOUT_SECONDS,
                             )
                             for _timing_name, _timing_ms in _ws_compression_timing.items():
                                 _record_ws_compression_timing(_timing_name, _timing_ms)
@@ -3924,6 +5583,7 @@ class OpenAIHandlerMixin:
                                     transforms_applied,
                                 )
                                 ws_frames_compressed += 1
+                                first_frame_rewritten = True
                         else:
                             _log_ws_passthrough(
                                 _ws_reason or "no_compression",
@@ -3951,12 +5611,14 @@ class OpenAIHandlerMixin:
                                 bytes_before=_ws_frame_bytes,
                                 failed=True,
                             )
+                    _timeout_failure = isinstance(_ce, asyncio.TimeoutError)
                     logger.warning(
-                        f"[{request_id}] WS /v1/responses compression failed "
+                        f"[{request_id}] WS /v1/responses compression "
+                        f"{'timed out' if _timeout_failure else 'failed'} "
                         f"(bytes={_ws_frame_bytes}): {type(_ce).__name__}: {_ce}"
                     )
                     _log_ws_passthrough(
-                        "compression_exception",
+                        "compression_timeout" if _timeout_failure else "compression_exception",
                         frame_index=1,
                         raw_bytes=_ws_frame_bytes,
                         frame_type="response.create" if body else "unknown",
@@ -3979,7 +5641,11 @@ class OpenAIHandlerMixin:
                         decide_compression_failure_action,
                     )
 
-                    _ws_action = decide_compression_failure_action(_ce, _ws_frame_bytes)
+                    _ws_action = decide_compression_failure_action(
+                        _ce,
+                        _ws_frame_bytes,
+                        client=client,
+                    )
                     if _ws_action.refuse:
                         logger.error(
                             "[%s] WS /v1/responses REFUSING to forward "
@@ -4015,6 +5681,32 @@ class OpenAIHandlerMixin:
                     else "unknown",
                 )
 
+            if not _ws_bypass:
+                (
+                    first_msg_raw,
+                    _shape_modified,
+                    _shape_labels,
+                    _shape_reason,
+                ) = _shape_openai_response_create_frame(
+                    first_msg_raw,
+                    input_tokens=_openai_response_create_frame_input_tokens(
+                        first_msg_raw,
+                        self.openai_provider,
+                    ),
+                    conversation_key=f"ws:{session_id}",
+                )
+                _append_unique_transforms(transforms_applied, _shape_labels)
+                if _shape_modified:
+                    if not first_frame_rewritten:
+                        ws_frames_compressed += 1
+                        first_frame_rewritten = True
+                    logger.info(
+                        "[%s] WS /v1/responses output shaping frame=%d labels=%s",
+                        request_id,
+                        1,
+                        _shape_labels,
+                    )
+
             _first_upstream_body: Any = None
             try:
                 _first_upstream_body = json.loads(first_msg_raw)
@@ -4036,190 +5728,127 @@ class OpenAIHandlerMixin:
                 },
             )
 
-            # --- Connect to upstream OpenAI WebSocket ---
-            logger.info(f"[{request_id}] WS /v1/responses connecting to {upstream_url}")
+            if ws_connected:
+                async with upstream:
+                    await upstream.send(first_msg_raw)
 
-            # Use ssl=True to let the websockets library handle SSL natively.
-            # Manual ssl.create_default_context() + certifi doesn't load the
-            # Windows system cert store, causing HTTP 500 on wss:// connections.
-            use_ssl: bool | None = True if upstream_url.startswith("wss://") else None
+                    # Unit 3: flag the upstream side flips on seeing
+                    # ``response.completed`` so the outer cause
+                    # classifier can prefer it over the raw
+                    # "upstream iterator ended" default.
+                    response_completed_seen = False
+                    # Captures the first exception surfaced by the
+                    # inner relay ``except`` blocks so the outer
+                    # classifier can still tell ``upstream_error``
+                    # from ``upstream_disconnect`` / ``response_completed``
+                    # even though the halves swallow and log.
+                    upstream_relay_error: BaseException | None = None
+                    client_relay_error: BaseException | None = None
 
-            ws_connected = False
-            ws_connect_attempts = max(1, getattr(self.config, "retry_max_attempts", 3))
-            ws_last_err: Exception | None = None
-            _upstream_connect_started = time.perf_counter()
-            _upstream_connect_recorded = False
-            _upstream_first_event_started: float | None = None
-
-            for ws_attempt in range(ws_connect_attempts):
-                try:
-                    async with websockets.connect(
-                        upstream_url,
-                        additional_headers=upstream_headers,
-                        subprotocols=(
-                            [websockets.Subprotocol(p) for p in client_subprotocols]
-                            if client_subprotocols and hasattr(websockets, "Subprotocol")
-                            else client_subprotocols or None
-                        ),
-                        ssl=use_ssl,
-                        open_timeout=max(30, self.config.connect_timeout_seconds * 3),
-                        close_timeout=10,
-                        ping_interval=20,
-                        ping_timeout=20,
-                    ) as upstream:
-                        ws_connected = True
-                        if not _upstream_connect_recorded:
-                            stage_timer.record(
-                                "upstream_connect",
-                                (time.perf_counter() - _upstream_connect_started) * 1000.0,
+                    async def _maybe_compress_response_create_frame(
+                        raw_msg: str,
+                        *,
+                        frame_index: int,
+                    ) -> tuple[str, bool, str | None]:
+                        """Compress a single client→upstream frame
+                        when its `type` is `response.create`. Other
+                        event types (response.cancel, session.update,
+                        etc.) pass through unchanged. Errors are
+                        warned and the original frame is returned —
+                        fail loud in logs, fail safe on the wire.
+                        Updates outer-scope ``tokens_saved``,
+                        ``transforms_applied``, and
+                        ``ws_frames_compressed`` so the session-end
+                        log reports cumulative savings across all
+                        frames in the WS session.
+                        """
+                        nonlocal tokens_saved, transforms_applied, attempted_input_tokens_total
+                        nonlocal ws_frames_compressed
+                        if _ws_bypass:
+                            _log_ws_passthrough(
+                                "bypass_header",
+                                frame_index=frame_index,
+                                raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
                             )
-                            _upstream_connect_recorded = True
-                            _upstream_first_event_started = time.perf_counter()
-                        await upstream.send(first_msg_raw)
-
-                        # Unit 3: flag the upstream side flips on seeing
-                        # ``response.completed`` so the outer cause
-                        # classifier can prefer it over the raw
-                        # "upstream iterator ended" default.
-                        response_completed_seen = False
-                        # Captures the first exception surfaced by the
-                        # inner relay ``except`` blocks so the outer
-                        # classifier can still tell ``upstream_error``
-                        # from ``upstream_disconnect`` / ``response_completed``
-                        # even though the halves swallow and log.
-                        upstream_relay_error: BaseException | None = None
-                        client_relay_error: BaseException | None = None
-
-                        async def _maybe_compress_response_create_frame(
-                            raw_msg: str,
-                            *,
-                            frame_index: int,
-                        ) -> tuple[str, bool, str | None]:
-                            """Compress a single client→upstream frame
-                            when its `type` is `response.create`. Other
-                            event types (response.cancel, session.update,
-                            etc.) pass through unchanged. Errors are
-                            warned and the original frame is returned —
-                            fail loud in logs, fail safe on the wire.
-                            Updates outer-scope ``tokens_saved``,
-                            ``transforms_applied``, and
-                            ``ws_frames_compressed`` so the session-end
-                            log reports cumulative savings across all
-                            frames in the WS session.
-                            """
-                            nonlocal tokens_saved, transforms_applied, attempted_input_tokens_total
-                            nonlocal ws_frames_compressed
-                            if _ws_bypass:
-                                _log_ws_passthrough(
-                                    "bypass_header",
-                                    frame_index=frame_index,
-                                    raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
-                                )
-                                return raw_msg, False, "bypass_header"
-                            if not self.config.optimize:
-                                _log_ws_passthrough(
-                                    "optimize_disabled",
-                                    frame_index=frame_index,
-                                    raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
-                                )
-                                return raw_msg, False, "optimize_disabled"
-                            _preflight_started = time.perf_counter()
-                            try:
-                                parsed_frame = json.loads(raw_msg)
-                            except json.JSONDecodeError:
-                                _log_ws_passthrough(
-                                    "non_json",
-                                    frame_index=frame_index,
-                                    raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
-                                )
-                                return raw_msg, False, "non_json"
-                            if (
-                                not isinstance(parsed_frame, dict)
-                                or parsed_frame.get("type") != "response.create"
-                            ):
-                                _log_ws_passthrough(
-                                    "not_response_create",
-                                    frame_index=frame_index,
-                                    raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
-                                    frame_type=(
-                                        parsed_frame.get("type")
-                                        if isinstance(parsed_frame, dict)
-                                        else type(parsed_frame).__name__
-                                    ),
-                                )
-                                return raw_msg, False, "not_response_create"
-                            wrapped_frame = isinstance(parsed_frame.get("response"), dict)
-                            inner_payload = (
-                                parsed_frame["response"] if wrapped_frame else parsed_frame
+                            return raw_msg, False, "bypass_header"
+                        if not self.config.optimize:
+                            _log_ws_passthrough(
+                                "optimize_disabled",
+                                frame_index=frame_index,
+                                raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
                             )
-                            if not isinstance(inner_payload, dict):
-                                _log_ws_passthrough(
-                                    "invalid_inner_payload",
-                                    frame_index=frame_index,
-                                    raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
-                                    frame_type="response.create",
-                                )
-                                return raw_msg, False, "invalid_inner_payload"
-                            frame_compression_elapsed_ms = 0.0
+                            return raw_msg, False, "optimize_disabled"
+                        _preflight_started = time.perf_counter()
+                        try:
+                            parsed_frame = json.loads(raw_msg)
+                        except json.JSONDecodeError:
+                            _log_ws_passthrough(
+                                "non_json",
+                                frame_index=frame_index,
+                                raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
+                            )
+                            return raw_msg, False, "non_json"
+                        if (
+                            not isinstance(parsed_frame, dict)
+                            or parsed_frame.get("type") != "response.create"
+                        ):
+                            _log_ws_passthrough(
+                                "not_response_create",
+                                frame_index=frame_index,
+                                raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
+                                frame_type=(
+                                    parsed_frame.get("type")
+                                    if isinstance(parsed_frame, dict)
+                                    else type(parsed_frame).__name__
+                                ),
+                            )
+                            return raw_msg, False, "not_response_create"
+                        wrapped_frame = isinstance(parsed_frame.get("response"), dict)
+                        inner_payload = parsed_frame["response"] if wrapped_frame else parsed_frame
+                        if not isinstance(inner_payload, dict):
+                            _log_ws_passthrough(
+                                "invalid_inner_payload",
+                                frame_index=frame_index,
+                                raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
+                                frame_type="response.create",
+                            )
+                            return raw_msg, False, "invalid_inner_payload"
+                        frame_compression_elapsed_ms = 0.0
+                        try:
+                            model_for_frame = inner_payload.get("model") or ""
+                            _frame_auth_mode = classify_auth_mode(ws_headers)
+                            _preflight_ms = (time.perf_counter() - _preflight_started) * 1000.0
+                            _record_ws_compression_timing(
+                                "compression_preflight_serialization",
+                                _preflight_ms,
+                            )
+                            _record_ws_compression_overhead(_preflight_ms)
+                            _compression_started = time.perf_counter()
                             try:
-                                model_for_frame = inner_payload.get("model") or ""
-                                _frame_auth_mode = classify_auth_mode(ws_headers)
-                                _preflight_ms = (time.perf_counter() - _preflight_started) * 1000.0
-                                _record_ws_compression_timing(
-                                    "compression_preflight_serialization",
-                                    _preflight_ms,
+                                (
+                                    new_inner,
+                                    modified,
+                                    frame_saved,
+                                    frame_transforms,
+                                    frame_reason,
+                                    bytes_before,
+                                    bytes_after,
+                                    frame_attempted_tokens,
+                                    frame_compression_timing,
+                                ) = await self._compress_openai_responses_payload_in_executor(
+                                    inner_payload,
+                                    model=model_for_frame,
+                                    request_id=request_id,
+                                    timeout=_codex_ws_compression_timeout_seconds()
+                                    if client == "codex"
+                                    else COMPRESSION_TIMEOUT_SECONDS,
                                 )
-                                _record_ws_compression_overhead(_preflight_ms)
-                                _compression_started = time.perf_counter()
-                                try:
-                                    (
-                                        new_inner,
-                                        modified,
-                                        frame_saved,
-                                        frame_transforms,
-                                        frame_reason,
-                                        bytes_before,
-                                        bytes_after,
-                                        frame_attempted_tokens,
-                                        frame_compression_timing,
-                                    ) = await self._compress_openai_responses_payload_in_executor(
-                                        inner_payload,
-                                        model=model_for_frame,
-                                        request_id=request_id,
-                                    )
-                                    for (
-                                        _timing_name,
-                                        _timing_ms,
-                                    ) in frame_compression_timing.items():
-                                        _record_ws_compression_timing(_timing_name, _timing_ms)
-                                finally:
-                                    frame_compression_elapsed_ms = (
-                                        time.perf_counter() - _compression_started
-                                    ) * 1000.0
-                                    _record_ws_compression_timing(
-                                        "compression_executor_wait_run",
-                                        frame_compression_elapsed_ms,
-                                    )
-                                    _record_ws_compression_overhead(frame_compression_elapsed_ms)
-                                record_frame = getattr(
-                                    getattr(self, "metrics", None),
-                                    "record_codex_ws_frame",
-                                    None,
-                                )
-                                if record_frame is not None:
-                                    record_frame(
-                                        elapsed_ms=frame_compression_elapsed_ms,
-                                        bytes_before=bytes_before,
-                                        bytes_after=bytes_after,
-                                        attempted_tokens=frame_attempted_tokens,
-                                        tokens_saved=frame_saved,
-                                        modified=modified,
-                                        strategy_chain=_codex_ws_strategy_chain(frame_transforms),
-                                        final_strategies=_codex_ws_final_strategies(
-                                            frame_compression_timing
-                                        ),
-                                    )
-                            except Exception as _frame_err:
+                                for _timing_name, _timing_ms in frame_compression_timing.items():
+                                    _record_ws_compression_timing(_timing_name, _timing_ms)
+                            except asyncio.TimeoutError as _frame_err:
+                                frame_compression_elapsed_ms = (
+                                    time.perf_counter() - _compression_started
+                                ) * 1000.0
                                 if frame_compression_elapsed_ms > 0:
                                     record_frame = getattr(
                                         getattr(self, "metrics", None),
@@ -4236,780 +5865,830 @@ class OpenAIHandlerMixin:
                                         )
                                 logger.warning(
                                     "[%s] WS /v1/responses frame compression "
-                                    "failed; forwarding original: %s: %s",
+                                    "timed out; forwarding original: %s: %s",
                                     request_id,
                                     type(_frame_err).__name__,
                                     _frame_err,
                                 )
                                 _log_ws_passthrough(
-                                    "compression_exception",
+                                    "compression_timeout",
                                     frame_index=frame_index,
                                     raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
                                     frame_type="response.create",
                                     model=str(inner_payload.get("model") or "unknown"),
                                 )
-                                return raw_msg, False, "compression_exception"
-                            if not modified:
-                                reason = frame_reason or "no_compression"
-                                _log_ws_passthrough(
-                                    reason,
-                                    frame_index=frame_index,
-                                    raw_bytes=bytes_before,
-                                    frame_type="response.create",
-                                    model=str(inner_payload.get("model") or "unknown"),
+                                return raw_msg, False, "compression_timeout"
+                            finally:
+                                frame_compression_elapsed_ms = (
+                                    time.perf_counter() - _compression_started
+                                ) * 1000.0
+                                _record_ws_compression_timing(
+                                    "compression_executor_wait_run",
+                                    frame_compression_elapsed_ms,
                                 )
-                                return raw_msg, False, reason
-                            if not isinstance(new_inner, dict):
-                                _log_ws_passthrough(
-                                    "compressed_payload_not_dict",
-                                    frame_index=frame_index,
-                                    raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
-                                    frame_type="response.create",
-                                    model=str(inner_payload.get("model") or "unknown"),
-                                )
-                                return raw_msg, False, "compressed_payload_not_dict"
-                            if wrapped_frame:
-                                _rewrite_started = time.perf_counter()
-                                parsed_frame["response"] = new_inner
-                                rewritten = json.dumps(parsed_frame)
-                            else:
-                                _rewrite_started = time.perf_counter()
-                                rewritten = json.dumps(new_inner)
-                            _rewrite_ms = (time.perf_counter() - _rewrite_started) * 1000.0
-                            _record_ws_compression_timing(
-                                "compression_payload_rewrite_json_dump",
-                                _rewrite_ms,
+                                _record_ws_compression_overhead(frame_compression_elapsed_ms)
+                            record_frame = getattr(
+                                getattr(self, "metrics", None),
+                                "record_codex_ws_frame",
+                                None,
                             )
-                            _record_ws_compression_overhead(_rewrite_ms)
-                            tokens_saved += int(frame_saved)
-                            attempted_input_tokens_total += int(frame_attempted_tokens)
-                            for t in frame_transforms:
-                                if t not in transforms_applied:
-                                    transforms_applied.append(t)
-                            ws_frames_compressed += 1
-                            logger.info(
-                                "[%s] WS /v1/responses frame compressed "
-                                "%d→%d bytes (%d tokens saved, "
-                                "auth_mode=%s, frame=%d)",
+                            if record_frame is not None:
+                                record_frame(
+                                    elapsed_ms=frame_compression_elapsed_ms,
+                                    bytes_before=bytes_before,
+                                    bytes_after=bytes_after,
+                                    attempted_tokens=frame_attempted_tokens,
+                                    tokens_saved=frame_saved,
+                                    modified=modified,
+                                    strategy_chain=_codex_ws_strategy_chain(frame_transforms),
+                                    final_strategies=_codex_ws_final_strategies(
+                                        frame_compression_timing
+                                    ),
+                                )
+                        except Exception as _frame_err:
+                            if frame_compression_elapsed_ms > 0:
+                                record_frame = getattr(
+                                    getattr(self, "metrics", None),
+                                    "record_codex_ws_frame",
+                                    None,
+                                )
+                                if record_frame is not None:
+                                    record_frame(
+                                        elapsed_ms=frame_compression_elapsed_ms,
+                                        bytes_before=len(raw_msg.encode("utf-8", errors="replace")),
+                                        failed=True,
+                                    )
+                            logger.warning(
+                                "[%s] WS /v1/responses frame compression "
+                                "failed; forwarding original: %s: %s",
                                 request_id,
-                                bytes_before,
-                                bytes_after,
-                                int(frame_saved),
-                                _frame_auth_mode.value,
-                                ws_frames_compressed,
+                                type(_frame_err).__name__,
+                                _frame_err,
                             )
-                            return rewritten, True, frame_reason or "compressed"
+                            _log_ws_passthrough(
+                                "compression_exception",
+                                frame_index=frame_index,
+                                raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
+                                frame_type="response.create",
+                                model=str(inner_payload.get("model") or "unknown"),
+                            )
+                            return raw_msg, False, "compression_exception"
+                        if not modified:
+                            reason = frame_reason or "no_compression"
+                            _log_ws_passthrough(
+                                reason,
+                                frame_index=frame_index,
+                                raw_bytes=bytes_before,
+                                frame_type="response.create",
+                                model=str(inner_payload.get("model") or "unknown"),
+                            )
+                            return raw_msg, False, reason
+                        if not isinstance(new_inner, dict):
+                            _log_ws_passthrough(
+                                "compressed_payload_not_dict",
+                                frame_index=frame_index,
+                                raw_bytes=len(raw_msg.encode("utf-8", errors="replace")),
+                                frame_type="response.create",
+                                model=str(inner_payload.get("model") or "unknown"),
+                            )
+                            return raw_msg, False, "compressed_payload_not_dict"
+                        if wrapped_frame:
+                            _rewrite_started = time.perf_counter()
+                            parsed_frame["response"] = new_inner
+                            rewritten = json.dumps(parsed_frame)
+                        else:
+                            _rewrite_started = time.perf_counter()
+                            rewritten = json.dumps(new_inner)
+                        _rewrite_ms = (time.perf_counter() - _rewrite_started) * 1000.0
+                        _record_ws_compression_timing(
+                            "compression_payload_rewrite_json_dump",
+                            _rewrite_ms,
+                        )
+                        _record_ws_compression_overhead(_rewrite_ms)
+                        tokens_saved += int(frame_saved)
+                        attempted_input_tokens_total += int(frame_attempted_tokens)
+                        for t in frame_transforms:
+                            if t not in transforms_applied:
+                                transforms_applied.append(t)
+                        ws_frames_compressed += 1
+                        logger.info(
+                            "[%s] WS /v1/responses frame compressed "
+                            "%d→%d bytes (%d tokens saved, "
+                            "auth_mode=%s, frame=%d)",
+                            request_id,
+                            bytes_before,
+                            bytes_after,
+                            int(frame_saved),
+                            _frame_auth_mode.value,
+                            ws_frames_compressed,
+                        )
+                        return rewritten, True, frame_reason or "compressed"
 
-                        async def _client_to_upstream() -> None:
-                            nonlocal client_relay_error, ws_response_create_frames
-                            nonlocal ws_client_frames_total, ws_cancel_frames
-                            nonlocal ws_last_client_frame_type, ws_client_disconnect_seen
-                            client_frame_index = 1
-                            try:
-                                while True:
-                                    msg = await websocket.receive_text()
-                                    client_frame_index += 1
-                                    ws_client_frames_total += 1
-                                    if session_handle is not None:
-                                        session_handle.mark_activity()
-                                    _inbound_frame_body: Any = None
-                                    try:
-                                        _inbound_frame_body = json.loads(msg)
-                                    except json.JSONDecodeError:
-                                        _inbound_frame_body = None
-                                    ws_last_client_frame_type = (
-                                        str(_inbound_frame_body.get("type") or "unknown")
-                                        if isinstance(_inbound_frame_body, dict)
-                                        else "non_json"
-                                    )
-                                    if ws_last_client_frame_type == "response.cancel":
-                                        ws_cancel_frames += 1
-                                        logger.info(
-                                            "[%s] WS client sent response.cancel "
-                                            "session_id=%s frame=%d cancels=%d",
-                                            request_id,
-                                            session_id,
-                                            client_frame_index,
-                                            ws_cancel_frames,
-                                        )
-                                    else:
-                                        logger.debug(
-                                            "[%s] WS client frame session_id=%s frame=%d type=%s",
-                                            request_id,
-                                            session_id,
-                                            client_frame_index,
-                                            ws_last_client_frame_type,
-                                        )
-                                    capture_codex_wire_debug(
-                                        "ws_inbound_client_frame",
-                                        request_id=request_id,
-                                        session_id=session_id,
-                                        transport="websocket",
-                                        direction="client_to_headroom",
-                                        url=_ws_url,
-                                        body=_inbound_frame_body,
-                                        raw_text=None if _inbound_frame_body is not None else msg,
-                                        metadata={"frame": client_frame_index},
-                                    )
-                                    if (
-                                        isinstance(_inbound_frame_body, dict)
-                                        and _inbound_frame_body.get("type") == "response.create"
-                                    ):
-                                        ws_response_create_frames += 1
-                                    (
-                                        msg,
-                                        _frame_modified,
-                                        _frame_reason,
-                                    ) = await _maybe_compress_response_create_frame(
-                                        msg,
-                                        frame_index=client_frame_index,
-                                    )
-                                    _outbound_frame_body: Any = None
-                                    try:
-                                        _outbound_frame_body = json.loads(msg)
-                                    except json.JSONDecodeError:
-                                        _outbound_frame_body = None
-                                    capture_codex_wire_debug(
-                                        "ws_upstream_client_frame",
-                                        request_id=request_id,
-                                        session_id=session_id,
-                                        transport="websocket",
-                                        direction="headroom_to_upstream",
-                                        url=upstream_url,
-                                        body=_outbound_frame_body,
-                                        raw_text=None if _outbound_frame_body is not None else msg,
-                                        metadata={
-                                            "frame": client_frame_index,
-                                            "tokens_saved_total": tokens_saved,
-                                            "transforms_applied": transforms_applied,
-                                        },
-                                    )
-                                    await upstream.send(msg)
-                            except asyncio.CancelledError:
-                                # Explicit cancel from the outer
-                                # orchestrator — re-raise so
-                                # ``t.cancelled()`` and ``t.exception()``
-                                # behave correctly in the caller.
-                                raise
-                            except Exception as relay_err:
-                                # Surface real errors to the classifier
-                                # without re-raising (existing fork
-                                # behavior: log and return so the
-                                # partner task can be cancelled
-                                # deterministically).
-                                if "WebSocketDisconnect" not in type(relay_err).__name__:
-                                    client_relay_error = relay_err
-                                    logger.debug(
-                                        f"[{request_id}] WS client→upstream relay ended: {relay_err}"
-                                    )
-                                else:
-                                    ws_client_disconnect_seen = True
+                    async def _client_to_upstream() -> None:
+                        nonlocal client_relay_error, ws_response_create_frames
+                        nonlocal ws_client_frames_total, ws_cancel_frames
+                        nonlocal ws_frames_compressed
+                        nonlocal ws_last_client_frame_type, ws_client_disconnect_seen
+                        client_frame_index = 1
+                        try:
+                            while True:
+                                msg = await websocket.receive_text()
+                                client_frame_index += 1
+                                ws_client_frames_total += 1
+                                if session_handle is not None:
+                                    session_handle.mark_activity()
+                                _inbound_frame_body: Any = None
+                                try:
+                                    _inbound_frame_body = json.loads(msg)
+                                except json.JSONDecodeError:
+                                    _inbound_frame_body = None
+                                ws_last_client_frame_type = (
+                                    str(_inbound_frame_body.get("type") or "unknown")
+                                    if isinstance(_inbound_frame_body, dict)
+                                    else "non_json"
+                                )
+                                if ws_last_client_frame_type == "response.cancel":
+                                    ws_cancel_frames += 1
                                     logger.info(
-                                        "[%s] WS client disconnected session_id=%s "
-                                        "frames=%d cancels=%d last_type=%s",
+                                        "[%s] WS client sent response.cancel "
+                                        "session_id=%s frame=%d cancels=%d",
                                         request_id,
                                         session_id,
-                                        ws_client_frames_total,
+                                        client_frame_index,
                                         ws_cancel_frames,
+                                    )
+                                else:
+                                    logger.debug(
+                                        "[%s] WS client frame session_id=%s frame=%d type=%s",
+                                        request_id,
+                                        session_id,
+                                        client_frame_index,
                                         ws_last_client_frame_type,
                                     )
-                                with contextlib.suppress(Exception):
-                                    await upstream.close()
+                                capture_codex_wire_debug(
+                                    "ws_inbound_client_frame",
+                                    request_id=request_id,
+                                    session_id=session_id,
+                                    transport="websocket",
+                                    direction="client_to_headroom",
+                                    url=_ws_url,
+                                    body=_inbound_frame_body,
+                                    raw_text=None if _inbound_frame_body is not None else msg,
+                                    metadata={"frame": client_frame_index},
+                                )
+                                if (
+                                    isinstance(_inbound_frame_body, dict)
+                                    and _inbound_frame_body.get("type") == "response.create"
+                                ):
+                                    ws_response_create_frames += 1
+                                (
+                                    msg,
+                                    _frame_modified,
+                                    _frame_reason,
+                                ) = await _maybe_compress_response_create_frame(
+                                    msg,
+                                    frame_index=client_frame_index,
+                                )
+                                if not _ws_bypass:
+                                    (
+                                        msg,
+                                        _shape_modified,
+                                        _shape_labels,
+                                        _shape_reason,
+                                    ) = _shape_openai_response_create_frame(
+                                        msg,
+                                        input_tokens=_openai_response_create_frame_input_tokens(
+                                            msg,
+                                            self.openai_provider,
+                                        ),
+                                        conversation_key=f"ws:{session_id}",
+                                    )
+                                    _append_unique_transforms(
+                                        transforms_applied,
+                                        _shape_labels,
+                                    )
+                                    if _shape_modified:
+                                        if not _frame_modified:
+                                            ws_frames_compressed += 1
+                                        _frame_modified = True
+                                        logger.info(
+                                            "[%s] WS /v1/responses output shaping frame=%d labels=%s",
+                                            request_id,
+                                            client_frame_index,
+                                            _shape_labels,
+                                        )
 
-                        async def _upstream_to_client() -> None:
-                            """Relay upstream→client with transparent memory tool handling.
+                                _outbound_frame_body: Any = None
+                                try:
+                                    _outbound_frame_body = json.loads(msg)
+                                except json.JSONDecodeError:
+                                    _outbound_frame_body = None
+                                capture_codex_wire_debug(
+                                    "ws_upstream_client_frame",
+                                    request_id=request_id,
+                                    session_id=session_id,
+                                    transport="websocket",
+                                    direction="headroom_to_upstream",
+                                    url=upstream_url,
+                                    body=_outbound_frame_body,
+                                    raw_text=None if _outbound_frame_body is not None else msg,
+                                    metadata={
+                                        "frame": client_frame_index,
+                                        "tokens_saved_total": tokens_saved,
+                                        "transforms_applied": transforms_applied,
+                                    },
+                                )
+                                await upstream.send(msg)
+                        except asyncio.CancelledError:
+                            # Explicit cancel from the outer
+                            # orchestrator — re-raise so
+                            # ``t.cancelled()`` and ``t.exception()``
+                            # behave correctly in the caller.
+                            raise
+                        except Exception as relay_err:
+                            # Surface real errors to the classifier
+                            # without re-raising (existing fork
+                            # behavior: log and return so the
+                            # partner task can be cancelled
+                            # deterministically).
+                            if "WebSocketDisconnect" not in type(relay_err).__name__:
+                                client_relay_error = relay_err
+                                logger.debug(
+                                    f"[{request_id}] WS client→upstream relay ended: {relay_err}"
+                                )
+                            else:
+                                ws_client_disconnect_seen = True
+                                logger.info(
+                                    "[%s] WS client disconnected session_id=%s "
+                                    "frames=%d cancels=%d last_type=%s",
+                                    request_id,
+                                    session_id,
+                                    ws_client_frames_total,
+                                    ws_cancel_frames,
+                                    ws_last_client_frame_type,
+                                )
+                            with contextlib.suppress(Exception):
+                                await upstream.close()
 
-                            Uses a buffer-then-decide approach:
-                            1. Buffer events until first output item arrives
-                            2. If first output is a memory tool → suppress entire response,
-                               execute tools silently, send continuation upstream
-                            3. If first output is non-memory → flush buffer, stream normally
-                            4. Continuation response events are relayed to Codex seamlessly
+                    async def _upstream_to_client() -> None:
+                        """Relay upstream→client with transparent memory tool handling.
 
-                            This prevents orphaned response.created events from confusing Codex.
-                            """
-                            from headroom.proxy.memory_handler import MEMORY_TOOL_NAMES
+                        Uses a buffer-then-decide approach:
+                        1. Buffer events until first output item arrives
+                        2. If first output is a memory tool → suppress entire response,
+                           execute tools silently, send continuation upstream
+                        3. If first output is non-memory → flush buffer, stream normally
+                        4. Continuation response events are relayed to Codex seamlessly
 
-                            # Unit 3: surface response.completed observation
-                            # to the outer scope so the termination-cause
-                            # classifier can prefer ``response_completed``
-                            # over ``upstream_disconnect``.
-                            nonlocal response_completed_seen
-                            nonlocal upstream_relay_error
-                            nonlocal ws_input_tokens_total, ws_output_tokens_total
-                            nonlocal ws_cache_read_tokens_total, ws_cache_write_tokens_total
-                            nonlocal ws_uncached_input_tokens_total
+                        This prevents orphaned response.created events from confusing Codex.
+                        """
+                        from headroom.proxy.memory_handler import MEMORY_TOOL_NAMES
+
+                        # Unit 3: surface response.completed observation
+                        # to the outer scope so the termination-cause
+                        # classifier can prefer ``response_completed``
+                        # over ``upstream_disconnect``.
+                        nonlocal response_completed_seen
+                        nonlocal upstream_relay_error
+                        nonlocal ws_input_tokens_total, ws_output_tokens_total
+                        nonlocal ws_cache_read_tokens_total, ws_cache_write_tokens_total
+                        nonlocal ws_uncached_input_tokens_total
+                        nonlocal ws_recorded_input_tokens_total
+                        nonlocal ws_recorded_output_tokens_total
+                        nonlocal ws_recorded_cache_read_tokens_total
+                        nonlocal ws_recorded_cache_write_tokens_total
+                        nonlocal ws_recorded_uncached_input_tokens_total
+                        nonlocal ws_recorded_tokens_saved_total
+                        nonlocal ws_recorded_overhead_ms_total, ws_recorded_ttfb_ms
+                        nonlocal ws_upstream_frames_total, ws_last_upstream_frame_type
+                        nonlocal ws_ttfb_ms
+
+                        memory_enabled = bool(self.memory_handler and memory_user_id)
+
+                        # Per-response state (reset after each response.completed)
+                        event_buffer: list[str] = []
+                        decided = False
+                        suppress_response = False
+                        pending_fcs: list[dict[str, Any]] = []
+                        resp_id: str | None = None
+
+                        def _reset() -> None:
+                            nonlocal decided, suppress_response, resp_id
+                            event_buffer.clear()
+                            decided = False
+                            suppress_response = False
+                            pending_fcs.clear()
+                            resp_id = None
+
+                        response_started_ms: float | None = None
+
+                        async def _record_ws_response_metrics() -> None:
+                            """Record one completed Responses turn on long-lived WS sessions."""
                             nonlocal ws_recorded_input_tokens_total
                             nonlocal ws_recorded_output_tokens_total
                             nonlocal ws_recorded_cache_read_tokens_total
                             nonlocal ws_recorded_cache_write_tokens_total
                             nonlocal ws_recorded_uncached_input_tokens_total
                             nonlocal ws_recorded_tokens_saved_total
+                            nonlocal ws_recorded_attempted_input_tokens_total
                             nonlocal ws_recorded_overhead_ms_total, ws_recorded_ttfb_ms
-                            nonlocal ws_upstream_frames_total, ws_last_upstream_frame_type
-                            nonlocal ws_ttfb_ms
 
-                            memory_enabled = bool(self.memory_handler and memory_user_id)
+                            input_delta = ws_input_tokens_total - ws_recorded_input_tokens_total
+                            output_delta = ws_output_tokens_total - ws_recorded_output_tokens_total
+                            cache_read_delta = (
+                                ws_cache_read_tokens_total - ws_recorded_cache_read_tokens_total
+                            )
+                            cache_write_delta = (
+                                ws_cache_write_tokens_total - ws_recorded_cache_write_tokens_total
+                            )
+                            uncached_delta = (
+                                ws_uncached_input_tokens_total
+                                - ws_recorded_uncached_input_tokens_total
+                            )
+                            saved_delta = tokens_saved - ws_recorded_tokens_saved_total
+                            attempted_delta = (
+                                attempted_input_tokens_total
+                                - ws_recorded_attempted_input_tokens_total
+                            )
+                            (
+                                overhead_delta_ms,
+                                ttfb_for_record_ms,
+                                dashboard_pipeline_timing,
+                            ) = _prepare_ws_performance_metrics()
+                            if (
+                                input_delta <= 0
+                                and output_delta <= 0
+                                and cache_read_delta <= 0
+                                and cache_write_delta <= 0
+                                and uncached_delta <= 0
+                                and saved_delta <= 0
+                                and attempted_delta <= 0
+                                and overhead_delta_ms <= 0
+                                and ttfb_for_record_ms <= 0
+                            ):
+                                return
 
-                            # Per-response state (reset after each response.completed)
-                            event_buffer: list[str] = []
-                            decided = False
-                            suppress_response = False
-                            pending_fcs: list[dict[str, Any]] = []
-                            resp_id: str | None = None
-
-                            def _reset() -> None:
-                                nonlocal decided, suppress_response, resp_id
-                                event_buffer.clear()
-                                decided = False
-                                suppress_response = False
-                                pending_fcs.clear()
-                                resp_id = None
-
-                            response_started_ms: float | None = None
-
-                            async def _record_ws_response_metrics() -> None:
-                                """Record one completed Responses turn on long-lived WS sessions."""
-                                nonlocal ws_recorded_input_tokens_total
-                                nonlocal ws_recorded_output_tokens_total
-                                nonlocal ws_recorded_cache_read_tokens_total
-                                nonlocal ws_recorded_cache_write_tokens_total
-                                nonlocal ws_recorded_uncached_input_tokens_total
-                                nonlocal ws_recorded_tokens_saved_total
-                                nonlocal ws_recorded_attempted_input_tokens_total
-                                nonlocal ws_recorded_overhead_ms_total, ws_recorded_ttfb_ms
-
-                                input_delta = ws_input_tokens_total - ws_recorded_input_tokens_total
-                                output_delta = (
-                                    ws_output_tokens_total - ws_recorded_output_tokens_total
-                                )
-                                cache_read_delta = (
-                                    ws_cache_read_tokens_total - ws_recorded_cache_read_tokens_total
-                                )
-                                cache_write_delta = (
-                                    ws_cache_write_tokens_total
-                                    - ws_recorded_cache_write_tokens_total
-                                )
-                                uncached_delta = (
-                                    ws_uncached_input_tokens_total
-                                    - ws_recorded_uncached_input_tokens_total
-                                )
-                                saved_delta = tokens_saved - ws_recorded_tokens_saved_total
-                                attempted_delta = (
-                                    attempted_input_tokens_total
-                                    - ws_recorded_attempted_input_tokens_total
-                                )
-                                (
-                                    overhead_delta_ms,
-                                    ttfb_for_record_ms,
-                                    dashboard_pipeline_timing,
-                                ) = _prepare_ws_performance_metrics()
-                                if (
-                                    input_delta <= 0
-                                    and output_delta <= 0
-                                    and cache_read_delta <= 0
-                                    and cache_write_delta <= 0
-                                    and uncached_delta <= 0
-                                    and saved_delta <= 0
-                                    and attempted_delta <= 0
-                                    and overhead_delta_ms <= 0
-                                    and ttfb_for_record_ms <= 0
-                                ):
-                                    return
-
-                                model_for_metrics = str(body.get("model") or "unknown")
-                                latency_ms = (
-                                    (time.perf_counter() * 1000.0 - response_started_ms)
-                                    if response_started_ms is not None
-                                    else 0.0
-                                )
-                                # Per-turn record: delta values capture
-                                # this turn's contribution since the
-                                # Codex WS handler accumulates session
-                                # totals. Pre-refactor this site
-                                # emitted only metrics + cost_tracker
-                                # — no RequestLog, no PERF — so Codex
-                                # traffic was invisible to
-                                # ``headroom perf`` and the recent-
-                                # requests feed. Funnel restores all
-                                # four effects uniformly per turn. Per-
-                                # turn outcomes carry ``ws_tags`` (the
-                                # `x-headroom-tag-*` headers extracted
-                                # at the WS upgrade) so dashboards can
-                                # slice WS turns by tag — same surface
-                                # as HTTP turns.
-                                await self._record_request_outcome(
-                                    RequestOutcome(
-                                        request_id=request_id,
-                                        provider="openai",
-                                        model=model_for_metrics,
-                                        original_tokens=max(0, input_delta) + max(0, saved_delta),
-                                        optimized_tokens=max(0, input_delta),
-                                        output_tokens=max(0, output_delta),
-                                        tokens_saved=max(0, saved_delta),
-                                        attempted_input_tokens=max(0, attempted_delta),
-                                        cache_read_tokens=max(0, cache_read_delta),
-                                        cache_write_tokens=max(0, cache_write_delta),
-                                        uncached_input_tokens=max(0, uncached_delta),
-                                        total_latency_ms=latency_ms,
-                                        overhead_ms=overhead_delta_ms,
-                                        ttfb_ms=ttfb_for_record_ms,
-                                        pipeline_timing=dashboard_pipeline_timing,
-                                        transforms_applied=tuple(transforms_applied),
-                                        num_messages=len(
-                                            body.get("messages") or body.get("input") or []
-                                        )
-                                        if isinstance(body, dict)
-                                        else 0,
-                                        tags=ws_tags,
-                                        client=client,
+                            model_for_metrics = str(body.get("model") or "unknown")
+                            latency_ms = (
+                                (time.perf_counter() * 1000.0 - response_started_ms)
+                                if response_started_ms is not None
+                                else 0.0
+                            )
+                            # Per-turn record: delta values capture
+                            # this turn's contribution since the
+                            # Codex WS handler accumulates session
+                            # totals. Pre-refactor this site
+                            # emitted only metrics + cost_tracker
+                            # — no RequestLog, no PERF — so Codex
+                            # traffic was invisible to
+                            # ``headroom perf`` and the recent-
+                            # requests feed. Funnel restores all
+                            # four effects uniformly per turn. Per-
+                            # turn outcomes carry ``ws_tags`` (the
+                            # `x-headroom-tag-*` headers extracted
+                            # at the WS upgrade) so dashboards can
+                            # slice WS turns by tag — same surface
+                            # as HTTP turns.
+                            await self._record_request_outcome(
+                                RequestOutcome(
+                                    request_id=request_id,
+                                    provider="openai",
+                                    model=model_for_metrics,
+                                    original_tokens=max(0, input_delta) + max(0, saved_delta),
+                                    optimized_tokens=max(0, input_delta),
+                                    output_tokens=max(0, output_delta),
+                                    tokens_saved=max(0, saved_delta),
+                                    attempted_input_tokens=max(0, attempted_delta),
+                                    cache_read_tokens=max(0, cache_read_delta),
+                                    cache_write_tokens=max(0, cache_write_delta),
+                                    uncached_input_tokens=max(0, uncached_delta),
+                                    total_latency_ms=latency_ms,
+                                    overhead_ms=overhead_delta_ms,
+                                    ttfb_ms=ttfb_for_record_ms,
+                                    pipeline_timing=dashboard_pipeline_timing,
+                                    transforms_applied=tuple(transforms_applied),
+                                    num_messages=len(
+                                        body.get("messages") or body.get("input") or []
                                     )
-                                )
-
-                                # Structured PERF log line so ``headroom perf``
-                                # counts this Codex turn. Pre-P2 this emit was
-                                # missing, which is why Codex traffic showed up
-                                # as ``Requests: 0`` in the perf report even
-                                # under heavy load — the same visibility bug
-                                # class as #327's "Cache write: 0" report.
-                                _perf_input_tokens = max(0, input_delta)
-                                _perf_cache_read = max(0, cache_read_delta)
-                                _perf_cache_write = max(0, cache_write_delta)
-                                _perf_cache_hit_pct = (
-                                    round(
-                                        _perf_cache_read
-                                        / (_perf_cache_read + _perf_cache_write)
-                                        * 100
-                                    )
-                                    if (_perf_cache_read + _perf_cache_write) > 0
-                                    else 0
-                                )
-                                _perf_tok_before = _perf_input_tokens + max(0, saved_delta)
-                                _perf_num_msgs = (
-                                    len(body.get("messages") or body.get("input") or [])
                                     if isinstance(body, dict)
-                                    else 0
+                                    else 0,
+                                    tags=ws_tags,
+                                    client=client,
                                 )
-                                logger.info(
-                                    f"[{request_id}] PERF "
-                                    f"model={model_for_metrics} msgs={_perf_num_msgs} "
-                                    f"tok_before={_perf_tok_before} "
-                                    f"tok_after={_perf_input_tokens} "
-                                    f"tok_saved={max(0, saved_delta)} "
-                                    f"cache_read={_perf_cache_read} "
-                                    f"cache_write={_perf_cache_write} "
-                                    f"cache_hit_pct={_perf_cache_hit_pct} "
-                                    f"opt_ms={overhead_delta_ms:.0f} "
-                                    f"transforms={_summarize_transforms(transforms_applied)}"
-                                )
+                            )
 
-                                ws_recorded_input_tokens_total = ws_input_tokens_total
-                                ws_recorded_output_tokens_total = ws_output_tokens_total
-                                ws_recorded_cache_read_tokens_total = ws_cache_read_tokens_total
-                                ws_recorded_cache_write_tokens_total = ws_cache_write_tokens_total
-                                ws_recorded_uncached_input_tokens_total = (
-                                    ws_uncached_input_tokens_total
+                            # Structured PERF log line so ``headroom perf``
+                            # counts this Codex turn. Pre-P2 this emit was
+                            # missing, which is why Codex traffic showed up
+                            # as ``Requests: 0`` in the perf report even
+                            # under heavy load — the same visibility bug
+                            # class as #327's "Cache write: 0" report.
+                            _perf_input_tokens = max(0, input_delta)
+                            _perf_cache_read = max(0, cache_read_delta)
+                            _perf_cache_write = max(0, cache_write_delta)
+                            _perf_cache_hit_pct = (
+                                round(
+                                    _perf_cache_read / (_perf_cache_read + _perf_cache_write) * 100
                                 )
-                                ws_recorded_tokens_saved_total = tokens_saved
-                                ws_recorded_attempted_input_tokens_total = (
-                                    attempted_input_tokens_total
-                                )
-                                ws_recorded_overhead_ms_total = _current_ws_overhead_ms()
-                                ws_recorded_compression_timing_totals.update(
-                                    ws_compression_timing_totals
-                                )
-                                if ttfb_for_record_ms > 0:
-                                    ws_recorded_ttfb_ms = True
+                                if (_perf_cache_read + _perf_cache_write) > 0
+                                else 0
+                            )
+                            _perf_tok_before = _perf_input_tokens + max(0, saved_delta)
+                            _perf_num_msgs = (
+                                len(body.get("messages") or body.get("input") or [])
+                                if isinstance(body, dict)
+                                else 0
+                            )
+                            logger.info(
+                                f"[{request_id}] PERF "
+                                f"model={model_for_metrics} msgs={_perf_num_msgs} "
+                                f"tok_before={_perf_tok_before} "
+                                f"tok_after={_perf_input_tokens} "
+                                f"tok_saved={max(0, saved_delta)} "
+                                f"cache_read={_perf_cache_read} "
+                                f"cache_write={_perf_cache_write} "
+                                f"cache_hit_pct={_perf_cache_hit_pct} "
+                                f"opt_ms={overhead_delta_ms:.0f} "
+                                f"transforms={_summarize_transforms(transforms_applied)} "
+                                f"client={client or ''}"
+                            )
 
-                            # The retry-loop variable is safe to close over here:
-                            # ``_upstream_to_client`` is defined and awaited within
-                            # a single iteration and never escapes.
-                            _first_event_started_at = _upstream_first_event_started  # noqa: B023
+                            ws_recorded_input_tokens_total = ws_input_tokens_total
+                            ws_recorded_output_tokens_total = ws_output_tokens_total
+                            ws_recorded_cache_read_tokens_total = ws_cache_read_tokens_total
+                            ws_recorded_cache_write_tokens_total = ws_cache_write_tokens_total
+                            ws_recorded_uncached_input_tokens_total = ws_uncached_input_tokens_total
+                            ws_recorded_tokens_saved_total = tokens_saved
+                            ws_recorded_attempted_input_tokens_total = attempted_input_tokens_total
+                            ws_recorded_overhead_ms_total = _current_ws_overhead_ms()
+                            ws_recorded_compression_timing_totals.update(
+                                ws_compression_timing_totals
+                            )
+                            if ttfb_for_record_ms > 0:
+                                ws_recorded_ttfb_ms = True
 
-                            try:
-                                upstream_frame_index = 0
-                                async for msg in upstream:
-                                    upstream_frame_index += 1
-                                    ws_upstream_frames_total += 1
-                                    if session_handle is not None:
-                                        session_handle.mark_activity()
-                                    if (
-                                        _first_event_started_at is not None
-                                        and "upstream_first_event" not in stage_timer
-                                    ):
-                                        if ws_ttfb_ms is None:
-                                            ws_ttfb_ms = (
-                                                time.perf_counter() - session_started_at
-                                            ) * 1000.0
-                                        stage_timer.record(
-                                            "upstream_first_event",
-                                            (time.perf_counter() - _first_event_started_at)
-                                            * 1000.0,
-                                        )
-                                    if isinstance(msg, bytes):
-                                        ws_last_upstream_frame_type = "binary"
-                                        capture_codex_wire_debug(
-                                            "ws_upstream_binary_frame",
-                                            request_id=request_id,
-                                            session_id=session_id,
-                                            transport="websocket",
-                                            direction="upstream_to_headroom",
-                                            url=upstream_url,
-                                            metadata={
-                                                "frame": upstream_frame_index,
-                                                "byte_count": len(msg),
-                                            },
-                                        )
-                                        await websocket.send_bytes(msg)
-                                        continue
-                                    msg_str = msg if isinstance(msg, str) else str(msg)
-                                    _upstream_frame_body: Any = None
-                                    try:
-                                        _upstream_frame_body = json.loads(msg_str)
-                                    except json.JSONDecodeError:
-                                        _upstream_frame_body = None
+                        # The retry-loop variable is safe to close over here:
+                        # ``_upstream_to_client`` is defined and awaited within
+                        # a single iteration and never escapes.
+                        _first_event_started_at = _upstream_first_event_started  # noqa: B023
+
+                        try:
+                            upstream_frame_index = 0
+                            async for msg in upstream:
+                                upstream_frame_index += 1
+                                ws_upstream_frames_total += 1
+                                if session_handle is not None:
+                                    session_handle.mark_activity()
+                                if (
+                                    _first_event_started_at is not None
+                                    and "upstream_first_event" not in stage_timer
+                                ):
+                                    if ws_ttfb_ms is None:
+                                        ws_ttfb_ms = (
+                                            time.perf_counter() - session_started_at
+                                        ) * 1000.0
+                                    stage_timer.record(
+                                        "upstream_first_event",
+                                        (time.perf_counter() - _first_event_started_at) * 1000.0,
+                                    )
+                                if isinstance(msg, bytes):
+                                    ws_last_upstream_frame_type = "binary"
                                     capture_codex_wire_debug(
-                                        "ws_upstream_text_frame",
+                                        "ws_upstream_binary_frame",
                                         request_id=request_id,
                                         session_id=session_id,
                                         transport="websocket",
                                         direction="upstream_to_headroom",
                                         url=upstream_url,
-                                        body=_upstream_frame_body,
-                                        raw_text=None
-                                        if _upstream_frame_body is not None
-                                        else msg_str,
-                                        metadata={"frame": upstream_frame_index},
+                                        metadata={
+                                            "frame": upstream_frame_index,
+                                            "byte_count": len(msg),
+                                        },
                                     )
+                                    await websocket.send_bytes(msg)
+                                    continue
+                                msg_str = msg if isinstance(msg, str) else str(msg)
+                                _upstream_frame_body: Any = None
+                                try:
+                                    _upstream_frame_body = json.loads(msg_str)
+                                except json.JSONDecodeError:
+                                    _upstream_frame_body = None
+                                capture_codex_wire_debug(
+                                    "ws_upstream_text_frame",
+                                    request_id=request_id,
+                                    session_id=session_id,
+                                    transport="websocket",
+                                    direction="upstream_to_headroom",
+                                    url=upstream_url,
+                                    body=_upstream_frame_body,
+                                    raw_text=None if _upstream_frame_body is not None else msg_str,
+                                    metadata={"frame": upstream_frame_index},
+                                )
 
-                                    # Parse event
-                                    try:
-                                        event = json.loads(msg_str)
-                                    except (json.JSONDecodeError, TypeError):
-                                        ws_last_upstream_frame_type = "non_json"
-                                        await websocket.send_text(msg_str)
-                                        continue
-
-                                    event_type = event.get("type", "")
-                                    ws_last_upstream_frame_type = str(event_type or "unknown")
-                                    logger.debug(
-                                        "[%s] WS upstream frame session_id=%s frame=%d type=%s",
-                                        request_id,
-                                        session_id,
-                                        upstream_frame_index,
-                                        ws_last_upstream_frame_type,
-                                    )
-                                    if event_type == "response.created":
-                                        response_started_ms = time.perf_counter() * 1000.0
-                                    (
-                                        usage_input_tokens,
-                                        usage_output_tokens,
-                                        usage_cache_read_tokens,
-                                        usage_cache_write_tokens,
-                                        usage_uncached_tokens,
-                                    ) = _extract_responses_usage(event)
-                                    if usage_input_tokens or usage_output_tokens:
-                                        ws_input_tokens_total += usage_input_tokens
-                                        ws_output_tokens_total += usage_output_tokens
-                                        ws_cache_read_tokens_total += usage_cache_read_tokens
-                                        ws_cache_write_tokens_total += usage_cache_write_tokens
-                                        ws_uncached_input_tokens_total += usage_uncached_tokens
-
-                                    if not memory_enabled:
-                                        if event_type == "response.completed":
-                                            response_completed_seen = True
-                                            await _record_ws_response_metrics()
-                                        await websocket.send_text(msg_str)
-                                        continue
-
-                                    # --- Phase 1: Buffer until first output item ---
-                                    if not decided:
-                                        event_buffer.append(msg_str)
-
-                                        if event_type == "response.output_item.added":
-                                            item = event.get("item", {})
-                                            if (
-                                                item.get("type") == "function_call"
-                                                and item.get("name") in MEMORY_TOOL_NAMES
-                                            ):
-                                                # Memory tool first → suppress entire response
-                                                suppress_response = True
-                                                decided = True
-                                                event_buffer.clear()
-                                                logger.info(
-                                                    f"[{request_id}] WS Memory: Detected "
-                                                    f"{item.get('name')} — suppressing response"
-                                                )
-                                            else:
-                                                # Non-memory first → flush buffer, pass through
-                                                decided = True
-                                                for buf in event_buffer:
-                                                    await websocket.send_text(buf)
-                                                event_buffer.clear()
-
-                                        elif event_type == "response.completed":
-                                            # No output items at all — flush
-                                            decided = True
-                                    for buf in event_buffer:
-                                        await websocket.send_text(buf)
-                                    event_buffer.clear()
-                                    await _record_ws_response_metrics()
-                                    _reset()
-                                    response_completed_seen = True
-
+                                # Parse event
+                                try:
+                                    event = json.loads(msg_str)
+                                except (json.JSONDecodeError, TypeError):
+                                    ws_last_upstream_frame_type = "non_json"
+                                    await websocket.send_text(msg_str)
                                     continue
 
-                                    # --- Phase 2a: Suppress mode (memory response) ---
-                                    if suppress_response:
-                                        if event_type == "response.output_item.done":
-                                            item = event.get("item", {})
-                                            if (
-                                                item.get("type") == "function_call"
-                                                and item.get("name") in MEMORY_TOOL_NAMES
-                                            ):
-                                                pending_fcs.append(item)
+                                event_type = event.get("type", "")
+                                ws_last_upstream_frame_type = str(event_type or "unknown")
+                                logger.debug(
+                                    "[%s] WS upstream frame session_id=%s frame=%d type=%s",
+                                    request_id,
+                                    session_id,
+                                    upstream_frame_index,
+                                    ws_last_upstream_frame_type,
+                                )
+                                if event_type == "response.created":
+                                    response_started_ms = time.perf_counter() * 1000.0
+                                (
+                                    usage_input_tokens,
+                                    usage_output_tokens,
+                                    usage_cache_read_tokens,
+                                    usage_cache_write_tokens,
+                                    usage_uncached_tokens,
+                                ) = _extract_responses_usage(event)
+                                if usage_input_tokens or usage_output_tokens:
+                                    ws_input_tokens_total += usage_input_tokens
+                                    ws_output_tokens_total += usage_output_tokens
+                                    ws_cache_read_tokens_total += usage_cache_read_tokens
+                                    ws_cache_write_tokens_total += usage_cache_write_tokens
+                                    ws_uncached_input_tokens_total += usage_uncached_tokens
 
-                                        elif event_type == "response.completed":
-                                            response_completed_seen = True
-                                            await _record_ws_response_metrics()
-                                            resp = event.get("response", {})
-                                            resp_id = resp.get("id")
-
-                                            if pending_fcs:
-                                                logger.info(
-                                                    f"[{request_id}] WS Memory: Executing "
-                                                    f"{len(pending_fcs)} tool(s) transparently"
-                                                )
-
-                                                # Execute memory tool calls
-                                                tool_outputs: list[dict[str, Any]] = []
-                                                for fc in pending_fcs:
-                                                    call_id = fc.get("call_id", fc.get("id", ""))
-                                                    fc_name = fc.get("name", "")
-                                                    args_str = fc.get("arguments", "{}")
-                                                    try:
-                                                        fc_args = json.loads(args_str)
-                                                    except json.JSONDecodeError:
-                                                        fc_args = {}
-
-                                                    await self.memory_handler._ensure_initialized()
-                                                    if self.memory_handler._backend:
-                                                        result = await self.memory_handler._execute_memory_tool(
-                                                            fc_name,
-                                                            fc_args,
-                                                            memory_user_id,
-                                                            "openai",
-                                                        )
-                                                    else:
-                                                        result = json.dumps(
-                                                            {"error": "backend not ready"}
-                                                        )
-
-                                                    tool_outputs.append(
-                                                        {
-                                                            "type": "function_call_output",
-                                                            "call_id": call_id,
-                                                            "output": result,
-                                                        }
-                                                    )
-                                                    logger.info(
-                                                        f"[{request_id}] WS Memory: Executed "
-                                                        f"{fc_name} for user {memory_user_id}"
-                                                    )
-
-                                                # Send continuation upstream
-                                                cont: dict[str, Any] = {
-                                                    "type": "response.create",
-                                                    "response": {"input": tool_outputs},
-                                                }
-                                                if resp_id:
-                                                    cont["response"]["previous_response_id"] = (
-                                                        resp_id
-                                                    )
-                                                await upstream.send(json.dumps(cont))
-                                                logger.info(
-                                                    f"[{request_id}] WS Memory: Sent continuation "
-                                                    f"with {len(tool_outputs)} result(s)"
-                                                )
-
-                                            _reset()
-                                        # All events suppressed in this mode
-                                        continue
-
-                                    # --- Phase 2b: Pass-through mode ---
+                                if not memory_enabled:
+                                    if event_type == "response.completed":
+                                        response_completed_seen = True
+                                        await _record_ws_response_metrics()
                                     await websocket.send_text(msg_str)
+                                    continue
 
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception as relay_err:
-                                if "WebSocketDisconnect" not in type(relay_err).__name__:
-                                    # Capture for the outer classifier
-                                    # so ``upstream_error`` can be
-                                    # distinguished from a clean
-                                    # upstream disconnect.
-                                    upstream_relay_error = relay_err
-                                    logger.debug(
-                                        f"[{request_id}] WS upstream→client relay ended: {relay_err}"
-                                    )
-                            finally:
-                                with contextlib.suppress(Exception):
-                                    await websocket.close()
+                                # --- Phase 1: Buffer until first output item ---
+                                if not decided:
+                                    event_buffer.append(msg_str)
 
-                        # --- Unit 3: deterministic relay-task cancellation ---
-                        # Spawn each half as a named task so we can:
-                        #   (a) attach them to the session registry for
-                        #       ``/debug/ws-sessions``,
-                        #   (b) cancel the survivor explicitly when the
-                        #       first one exits, and
-                        #   (c) classify the termination cause for the
-                        #       duration histogram.
-                        client_task = asyncio.create_task(
-                            _client_to_upstream(),
-                            name=f"codex-ws-c2u-{session_id}",
-                        )
-                        upstream_task = asyncio.create_task(
-                            _upstream_to_client(),
-                            name=f"codex-ws-u2c-{session_id}",
-                        )
-                        relay_tasks = [client_task, upstream_task]
-                        if ws_sessions is not None:
-                            ws_sessions.attach_tasks(session_id, relay_tasks)
-                            metrics_for_tasks = getattr(self, "metrics", None)
-                            if metrics_for_tasks is not None and hasattr(
-                                metrics_for_tasks, "inc_active_relay_tasks"
-                            ):
-                                try:
-                                    metrics_for_tasks.inc_active_relay_tasks(len(relay_tasks))
-                                except Exception:  # pragma: no cover - defensive
-                                    pass
-
-                        try:
-                            done, pending = await asyncio.wait(
-                                {client_task, upstream_task},
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-                            # Cancel the survivor so we don't leak the
-                            # partner task. Suppress the CancelledError
-                            # we just raised ourselves — any *other*
-                            # exception from the cancelled task is
-                            # already logged inside its own try/except.
-                            for t in pending:
-                                t.cancel()
-                            if pending:
-                                with contextlib.suppress(asyncio.CancelledError):
-                                    await asyncio.gather(*pending, return_exceptions=True)
-
-                            # Classify termination cause from whichever
-                            # task completed first. ``CancelledError``
-                            # can show up on the "done" side if the
-                            # handler itself was cancelled from outside
-                            # (e.g. server shutdown).
-                            for t in done:
-                                exc = None
-                                # Cancelled tasks raise CancelledError from
-                                # .exception(); surface it explicitly so the
-                                # downstream ``isinstance(exc, CancelledError)``
-                                # branches actually run. For any other
-                                # unexpected state (``InvalidStateError`` if
-                                # the task somehow isn't done — shouldn't
-                                # happen post-gather but defensive), we
-                                # suppress and leave ``exc`` as ``None``.
-                                if t.cancelled():
-                                    exc = asyncio.CancelledError()
-                                else:
-                                    with contextlib.suppress(asyncio.InvalidStateError):
-                                        exc = t.exception()
-                                task_name = t.get_name() or ""
-                                if t is client_task:
-                                    if client_relay_error is not None:
-                                        termination_cause = "client_error"
-                                    elif exc is None:
-                                        termination_cause = "client_disconnect"
-                                    elif isinstance(exc, asyncio.CancelledError):
-                                        termination_cause = "client_disconnect"
-                                    else:
-                                        # Distinguish legitimate client
-                                        # disconnect exceptions from
-                                        # real errors: WebSocketDisconnect
-                                        # is a normal client exit.
-                                        if "WebSocketDisconnect" in type(exc).__name__:
-                                            termination_cause = "client_disconnect"
+                                    if event_type == "response.output_item.added":
+                                        item = event.get("item", {})
+                                        if (
+                                            item.get("type") == "function_call"
+                                            and item.get("name") in MEMORY_TOOL_NAMES
+                                        ):
+                                            # Memory tool first → suppress entire response
+                                            suppress_response = True
+                                            decided = True
+                                            event_buffer.clear()
+                                            logger.info(
+                                                f"[{request_id}] WS Memory: Detected "
+                                                f"{item.get('name')} — suppressing response"
+                                            )
                                         else:
-                                            termination_cause = "client_error"
-                                elif t is upstream_task:
-                                    if upstream_relay_error is not None:
-                                        termination_cause = "upstream_error"
-                                        logger.debug(
-                                            f"[{request_id}] WS relay {task_name} "
-                                            f"raised: {upstream_relay_error!r}"
-                                        )
-                                    elif exc is None:
-                                        termination_cause = (
-                                            "response_completed"
-                                            if response_completed_seen
-                                            else "upstream_disconnect"
-                                        )
-                                    elif isinstance(exc, asyncio.CancelledError):
-                                        termination_cause = "upstream_disconnect"
-                                    else:
-                                        termination_cause = "upstream_error"
-                                        logger.debug(
-                                            f"[{request_id}] WS relay {task_name} raised: {exc!r}"
-                                        )
-                            if (
-                                ws_cancel_frames > 0
-                                and not response_completed_seen
-                                and termination_cause
-                                in {"upstream_disconnect", "client_disconnect", "unknown"}
-                            ):
-                                termination_cause = "client_cancel"
+                                            # Non-memory first → flush buffer, pass through
+                                            decided = True
+                                            for buf in event_buffer:
+                                                await websocket.send_text(buf)
+                                            event_buffer.clear()
+
+                                    elif event_type == "response.completed":
+                                        # No output items at all — flush
+                                        decided = True
+                                for buf in event_buffer:
+                                    await websocket.send_text(buf)
+                                event_buffer.clear()
+                                await _record_ws_response_metrics()
+                                _reset()
+                                response_completed_seen = True
+
+                                continue
+
+                                # --- Phase 2a: Suppress mode (memory response) ---
+                                if suppress_response:
+                                    if event_type == "response.output_item.done":
+                                        item = event.get("item", {})
+                                        if (
+                                            item.get("type") == "function_call"
+                                            and item.get("name") in MEMORY_TOOL_NAMES
+                                        ):
+                                            pending_fcs.append(item)
+
+                                    elif event_type == "response.completed":
+                                        response_completed_seen = True
+                                        await _record_ws_response_metrics()
+                                        resp = event.get("response", {})
+                                        resp_id = resp.get("id")
+
+                                        if pending_fcs:
+                                            logger.info(
+                                                f"[{request_id}] WS Memory: Executing "
+                                                f"{len(pending_fcs)} tool(s) transparently"
+                                            )
+
+                                            # Execute memory tool calls
+                                            tool_outputs: list[dict[str, Any]] = []
+                                            for fc in pending_fcs:
+                                                call_id = fc.get("call_id", fc.get("id", ""))
+                                                fc_name = fc.get("name", "")
+                                                args_str = fc.get("arguments", "{}")
+                                                try:
+                                                    fc_args = json.loads(args_str)
+                                                except json.JSONDecodeError:
+                                                    fc_args = {}
+
+                                                await self.memory_handler._ensure_initialized()
+                                                if self.memory_handler._backend:
+                                                    result = await self.memory_handler._execute_memory_tool(
+                                                        fc_name,
+                                                        fc_args,
+                                                        memory_user_id,
+                                                        "openai",
+                                                    )
+                                                else:
+                                                    result = json.dumps(
+                                                        {"error": "backend not ready"}
+                                                    )
+
+                                                tool_outputs.append(
+                                                    {
+                                                        "type": "function_call_output",
+                                                        "call_id": call_id,
+                                                        "output": result,
+                                                    }
+                                                )
+                                                logger.info(
+                                                    f"[{request_id}] WS Memory: Executed "
+                                                    f"{fc_name} for user {memory_user_id}"
+                                                )
+
+                                            # Send continuation upstream
+                                            cont: dict[str, Any] = {
+                                                "type": "response.create",
+                                                "response": {"input": tool_outputs},
+                                            }
+                                            if resp_id:
+                                                cont["response"]["previous_response_id"] = resp_id
+                                            await upstream.send(json.dumps(cont))
+                                            logger.info(
+                                                f"[{request_id}] WS Memory: Sent continuation "
+                                                f"with {len(tool_outputs)} result(s)"
+                                            )
+
+                                        _reset()
+                                    # All events suppressed in this mode
+                                    continue
+
+                                # --- Phase 2b: Pass-through mode ---
+                                await websocket.send_text(msg_str)
+
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as relay_err:
+                            if "WebSocketDisconnect" not in type(relay_err).__name__:
+                                # Capture for the outer classifier
+                                # so ``upstream_error`` can be
+                                # distinguished from a clean
+                                # upstream disconnect.
+                                upstream_relay_error = relay_err
+                                logger.debug(
+                                    f"[{request_id}] WS upstream→client relay ended: {relay_err}"
+                                )
                         finally:
-                            # In case anything above raised before the
-                            # cancel-and-await loop ran.
-                            for t in relay_tasks:
-                                if not t.done():
-                                    t.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
-                                await asyncio.gather(*relay_tasks, return_exceptions=True)
+                            with contextlib.suppress(Exception):
+                                await websocket.close()
 
-                        logger.info(
-                            "[%s] WS /v1/responses completed "
-                            "(tokens_saved=%d, cause=%s, client_frames=%d, upstream_frames=%d, "
-                            "cancel_frames=%d, client_disconnect=%s, last_client_type=%s, "
-                            "last_upstream_type=%s)",
-                            request_id,
-                            tokens_saved,
-                            termination_cause,
-                            ws_client_frames_total,
-                            ws_upstream_frames_total,
-                            ws_cancel_frames,
-                            ws_client_disconnect_seen,
-                            ws_last_client_frame_type,
-                            ws_last_upstream_frame_type,
+                    # --- Unit 3: deterministic relay-task cancellation ---
+                    # Spawn each half as a named task so we can:
+                    #   (a) attach them to the session registry for
+                    #       ``/debug/ws-sessions``,
+                    #   (b) cancel the survivor explicitly when the
+                    #       first one exits, and
+                    #   (c) classify the termination cause for the
+                    #       duration histogram.
+                    client_task = asyncio.create_task(
+                        _client_to_upstream(),
+                        name=f"codex-ws-c2u-{session_id}",
+                    )
+                    upstream_task = asyncio.create_task(
+                        _upstream_to_client(),
+                        name=f"codex-ws-u2c-{session_id}",
+                    )
+                    relay_tasks = [client_task, upstream_task]
+                    if ws_sessions is not None:
+                        ws_sessions.attach_tasks(session_id, relay_tasks)
+                        metrics_for_tasks = getattr(self, "metrics", None)
+                        if metrics_for_tasks is not None and hasattr(
+                            metrics_for_tasks, "inc_active_relay_tasks"
+                        ):
+                            try:
+                                metrics_for_tasks.inc_active_relay_tasks(len(relay_tasks))
+                            except Exception:  # pragma: no cover - defensive
+                                pass
+
+                    try:
+                        done, pending = await asyncio.wait(
+                            {client_task, upstream_task},
+                            return_when=asyncio.FIRST_COMPLETED,
                         )
-                    break
-                except Exception as ws_err:
-                    if ws_connected:
-                        # WS was established but broke mid-stream — re-raise
-                        raise
+                        # Cancel the survivor so we don't leak the
+                        # partner task. Suppress the CancelledError
+                        # we just raised ourselves — any *other*
+                        # exception from the cancelled task is
+                        # already logged inside its own try/except.
+                        for t in pending:
+                            t.cancel()
+                        if pending:
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await asyncio.gather(*pending, return_exceptions=True)
 
-                    ws_last_err = ws_err
-                    if ws_attempt >= ws_connect_attempts - 1:
-                        break
+                        # Classify termination cause from whichever
+                        # task completed first. ``CancelledError``
+                        # can show up on the "done" side if the
+                        # handler itself was cancelled from outside
+                        # (e.g. server shutdown).
+                        for t in done:
+                            exc = None
+                            # Cancelled tasks raise CancelledError from
+                            # .exception(); surface it explicitly so the
+                            # downstream ``isinstance(exc, CancelledError)``
+                            # branches actually run. For any other
+                            # unexpected state (``InvalidStateError`` if
+                            # the task somehow isn't done — shouldn't
+                            # happen post-gather but defensive), we
+                            # suppress and leave ``exc`` as ``None``.
+                            if t.cancelled():
+                                exc = asyncio.CancelledError()
+                            else:
+                                with contextlib.suppress(asyncio.InvalidStateError):
+                                    exc = t.exception()
+                            task_name = t.get_name() or ""
+                            if t is client_task:
+                                if client_relay_error is not None:
+                                    termination_cause = "client_error"
+                                elif exc is None:
+                                    termination_cause = "client_disconnect"
+                                elif isinstance(exc, asyncio.CancelledError):
+                                    termination_cause = "client_disconnect"
+                                else:
+                                    # Distinguish legitimate client
+                                    # disconnect exceptions from
+                                    # real errors: WebSocketDisconnect
+                                    # is a normal client exit.
+                                    if "WebSocketDisconnect" in type(exc).__name__:
+                                        termination_cause = "client_disconnect"
+                                    else:
+                                        termination_cause = "client_error"
+                            elif t is upstream_task:
+                                if upstream_relay_error is not None:
+                                    termination_cause = "upstream_error"
+                                    logger.debug(
+                                        f"[{request_id}] WS relay {task_name} "
+                                        f"raised: {upstream_relay_error!r}"
+                                    )
+                                elif exc is None:
+                                    termination_cause = (
+                                        "response_completed"
+                                        if response_completed_seen
+                                        else "upstream_disconnect"
+                                    )
+                                elif isinstance(exc, asyncio.CancelledError):
+                                    termination_cause = "upstream_disconnect"
+                                else:
+                                    termination_cause = "upstream_error"
+                                    logger.debug(
+                                        f"[{request_id}] WS relay {task_name} raised: {exc!r}"
+                                    )
+                        if (
+                            ws_cancel_frames > 0
+                            and not response_completed_seen
+                            and termination_cause
+                            in {"upstream_disconnect", "client_disconnect", "unknown"}
+                        ):
+                            termination_cause = "client_cancel"
+                    finally:
+                        # In case anything above raised before the
+                        # cancel-and-await loop ran.
+                        for t in relay_tasks:
+                            if not t.done():
+                                t.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.gather(*relay_tasks, return_exceptions=True)
 
-                    delay_with_jitter = jitter_delay_ms(
-                        self.config.retry_base_delay_ms,
-                        self.config.retry_max_delay_ms,
-                        ws_attempt,
+                    logger.info(
+                        "[%s] WS /v1/responses completed "
+                        "(tokens_saved=%d, cause=%s, client_frames=%d, upstream_frames=%d, "
+                        "cancel_frames=%d, client_disconnect=%s, last_client_type=%s, "
+                        "last_upstream_type=%s)",
+                        request_id,
+                        tokens_saved,
+                        termination_cause,
+                        ws_client_frames_total,
+                        ws_upstream_frames_total,
+                        ws_cancel_frames,
+                        ws_client_disconnect_seen,
+                        ws_last_client_frame_type,
+                        ws_last_upstream_frame_type,
                     )
-                    logger.warning(
-                        f"[{request_id}] WS upstream connect failed "
-                        f"(attempt {ws_attempt + 1}/{ws_connect_attempts}): {ws_err}; "
-                        f"retrying in {delay_with_jitter:.0f}ms"
-                    )
-                    await asyncio.sleep(delay_with_jitter / 1000)
-
-            if not ws_connected:
+            else:
                 # WS upgrade failed (HTTP 500 from OpenAI is common).
                 # Fall back to HTTP POST streaming and relay SSE events
                 # back over the client WebSocket transparently.
@@ -5217,6 +6896,12 @@ class OpenAIHandlerMixin:
                 "total_session",
                 (time.perf_counter() - session_started_at) * 1000.0,
             )
+            # Close the upstream WS on early-return paths (e.g. first-frame
+            # timeout after we connected). The relay path closes it via
+            # `async with upstream`; this idempotent backstop covers the rest.
+            with contextlib.suppress(Exception):
+                if upstream is not None:
+                    await upstream.close()
             # Unit 3: deregister the session before (or independently
             # of) the stage-timings log so a failure there cannot leak
             # the registry entry. ``deregister`` is idempotent, so a
@@ -5336,10 +7021,8 @@ class OpenAIHandlerMixin:
         # is always synthesized from the WebSocket frame so the body is
         # treated as mutated; we still go through the canonical path so
         # numeric precision and UTF-8 are preserved.
-        from headroom.proxy.helpers import (
-            log_outbound_request,
-            prepare_outbound_body_bytes,
-        )
+        from headroom.proxy.body_forwarding import prepare_outbound_body_bytes
+        from headroom.proxy.helpers import log_outbound_request
 
         outbound_bytes, outbound_source = prepare_outbound_body_bytes(
             body=http_body,
@@ -5393,6 +7076,17 @@ class OpenAIHandlerMixin:
                             }
                             await websocket.send_text(json.dumps(error_event))
                             return
+
+                        # Refresh Codex /stats from the fallback response
+                        # headers. We can't forward them onto the client 101
+                        # (already accepted headerless on this arm), but /stats
+                        # parity is still worth keeping on a WS->HTTP fallback.
+                        with contextlib.suppress(Exception):
+                            from headroom.subscription.codex_rate_limits import (
+                                get_codex_rate_limit_state,
+                            )
+
+                            get_codex_rate_limit_state().update_from_headers(dict(response.headers))
 
                         # Relay SSE events as WS text messages
                         buffer = ""
@@ -5554,7 +7248,10 @@ class OpenAIHandlerMixin:
             protect_recent = compress_config.get("protect_recent")
             protect_analysis_context = compress_config.get("protect_analysis_context")
 
-            pipeline_kwargs: dict = {"model_limit": context_limit}
+            pipeline_kwargs: dict = {
+                "model_limit": context_limit,
+                **proxy_pipeline_kwargs(self.config),
+            }
             if compress_user_messages:
                 pipeline_kwargs["compress_user_messages"] = True
             if target_ratio is not None:
@@ -5564,10 +7261,18 @@ class OpenAIHandlerMixin:
             if protect_analysis_context is not None:
                 pipeline_kwargs["protect_analysis_context"] = bool(protect_analysis_context)
 
-            result = self.openai_pipeline.apply(
-                messages=messages,
-                model=model,
-                **pipeline_kwargs,
+            # Offload the CPU-bound pipeline to the bounded compression executor
+            # (mirrors the request handlers above). Running apply() inline blocked
+            # the single event loop on a large payload, so even GET /health stalled
+            # until it finished (#718). The executor also enforces a timeout so a
+            # too-large body fails fast instead of hanging forever.
+            result = await self._run_compression_in_executor(
+                lambda: self.openai_pipeline.apply(
+                    messages=messages,
+                    model=model,
+                    **pipeline_kwargs,
+                ),
+                timeout=COMPRESSION_TIMEOUT_SECONDS,
             )
 
             return JSONResponse(
@@ -5585,6 +7290,25 @@ class OpenAIHandlerMixin:
                     "transforms_summary": result.transforms_summary,
                     "ccr_hashes": result.markers_inserted,
                 }
+            )
+        except TimeoutError:
+            logger.warning(
+                "Compression timed out after %.0fs; failing open with original messages",
+                COMPRESSION_TIMEOUT_SECONDS,
+            )
+            return JSONResponse(
+                content={
+                    "messages": messages,
+                    "tokens_before": 0,
+                    "tokens_after": 0,
+                    "tokens_saved": 0,
+                    "compression_ratio": 1.0,
+                    "transforms_applied": [],
+                    "transforms_summary": {},
+                    "ccr_hashes": [],
+                    "compression_skipped": True,
+                    "skip_reason": "compression_timeout",
+                },
             )
         except Exception as e:
             logger.exception("Compression failed: %s", e)
@@ -5615,8 +7339,23 @@ class OpenAIHandlerMixin:
         """
         from fastapi.responses import Response
 
+        if endpoint_name in {"streamGenerateContent", "streamRawPredict"} and provider:
+            return await self._handle_streaming_passthrough(
+                request=request,
+                base_url=base_url,
+                endpoint_name=endpoint_name,
+                provider=provider,
+            )
+
         start_time = time.time()
         path = request.url.path
+        if provider == "anthropic" and endpoint_name == "models" and path.startswith("/v1/models/"):
+            from headroom.providers.anthropic import sanitize_anthropic_model_id
+
+            raw_model_id = path[len("/v1/models/") :]
+            clean_model_id = sanitize_anthropic_model_id(unquote(raw_model_id))
+            if clean_model_id != unquote(raw_model_id):
+                path = "/v1/models/" + quote(clean_model_id, safe="")
         url = build_copilot_upstream_url(base_url, path)
 
         # Preserve query string parameters
@@ -5629,7 +7368,11 @@ class OpenAIHandlerMixin:
         client = classify_client(headers)
         tags = extract_tags(headers)
         # PR-A5 (P5-49): strip internal x-headroom-* before forwarding upstream.
-        from headroom.proxy.helpers import _strip_internal_headers, log_outbound_headers
+        from headroom.proxy.helpers import (
+            _strip_internal_headers,
+            log_outbound_headers,
+            request_with_transient_retry,
+        )
 
         _pre_strip_count_pt = sum(1 for k in headers if k.lower().startswith("x-headroom-"))
         headers = _strip_internal_headers(headers)
@@ -5642,8 +7385,22 @@ class OpenAIHandlerMixin:
         body = await request.body()
 
         headers = await apply_copilot_api_auth(headers, url=url)
+        # Cloudflare bot-management challenges our HTTP/2 fingerprint on
+        # ChatGPT's sensitive account endpoints (/backend-api/me,
+        # /backend-api/accounts/check), returning a 403 challenge page instead
+        # of JSON and collapsing the Codex account menu to just "Settings".
+        # Those endpoints answer fine over HTTP/1.1, so forward ChatGPT
+        # passthrough on the HTTP/1.1 client. Other hosts keep HTTP/2.
+        passthrough_client = self.http_client
+        if _prefers_http1_passthrough(base_url):
+            passthrough_client = self.http_client_h1 or self.http_client
         try:
-            response = await self.http_client.request(  # type: ignore[union-attr]
+            # Retry once on a transient keep-alive close (httpx
+            # RemoteProtocolError / "incomplete chunked read"): the upstream
+            # closed a pooled connection httpx then reused. A fresh connection
+            # succeeds, mirroring what a direct curl call does. See GH #1112.
+            response = await request_with_transient_retry(
+                passthrough_client,  # type: ignore[arg-type]
                 method=request.method,
                 url=url,
                 headers=headers,
@@ -5669,29 +7426,91 @@ class OpenAIHandlerMixin:
                 status_code=502,
                 media_type="application/json",
             )
+        except httpx.RemoteProtocolError as e:
+            # Persisted across the retry: the upstream really is sending an
+            # incomplete response. Return a clear 502 instead of letting the
+            # raw protocol error surface as an opaque/unhandled 502.
+            logger.warning(
+                "Passthrough upstream closed connection without a complete "
+                "response after retry: %s %s -> %s: %s",
+                request.method,
+                path,
+                url,
+                e,
+            )
+            return Response(
+                content=json.dumps(
+                    {
+                        "error": {
+                            "type": "upstream_protocol_error",
+                            # Full exception detail is logged server-side above;
+                            # keep the client-facing message generic so upstream
+                            # exception/stack-trace text is not exposed (CodeQL
+                            # py/stack-trace-exposure).
+                            "message": (
+                                "Upstream closed the connection without sending "
+                                "a complete response."
+                            ),
+                        }
+                    }
+                ),
+                status_code=502,
+                media_type="application/json",
+            )
 
         # Remove compression headers since httpx already decompressed the response
-        response_headers = dict(response.headers)
-        response_headers.pop("content-encoding", None)
-        response_headers.pop("content-length", None)  # Length changed after decompression
+        response_headers = _sanitize_forwarded_response_headers(response.headers)
+        response_content = response.content
+
+        if provider == "anthropic" and endpoint_name == "models":
+            from headroom.providers.anthropic import sanitize_anthropic_model_metadata
+
+            try:
+                payload = response.json()
+                sanitized_payload = sanitize_anthropic_model_metadata(payload)
+            except (TypeError, ValueError):
+                sanitized_payload = None
+            if sanitized_payload is not None and sanitized_payload != payload:
+                response_content = json.dumps(
+                    sanitized_payload,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                response_headers["content-type"] = "application/json"
 
         # Passthrough request: forwarded upstream with no transforms.
         # Still recorded so dashboards see traffic on the passthrough
-        # endpoints. Funnel handles the "no tokens, no cache" shape
-        # via zero defaults.
+        # endpoints. When the upstream exposes provider-native usage
+        # fields, normalize them so dashboard totals do not collapse to
+        # zero for Vertex/Gemini and other pass-through endpoints.
         if endpoint_name and provider:
             latency_ms = (time.time() - start_time) * 1000
             request_id = await self._next_request_id()
+            usage: dict[str, int] = {}
+            if response.headers.get("content-type", "").lower().startswith("application/json"):
+                try:
+                    usage = _passthrough_usage_from_json(response.json())
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    usage = {}
+            input_tokens = usage.get("input_tokens", 0)
+            output_tokens = usage.get("output_tokens", 0)
+            cache_read_tokens = usage.get("cache_read_input_tokens", 0)
+            cache_write_tokens = usage.get("cache_creation_input_tokens", 0)
+            uncached_input_tokens = max(0, input_tokens - cache_read_tokens - cache_write_tokens)
             await self._record_request_outcome(
                 RequestOutcome(
                     request_id=request_id,
                     provider=provider,
-                    model=f"passthrough:{endpoint_name}",
-                    original_tokens=0,
-                    optimized_tokens=0,
-                    output_tokens=0,
+                    model=_passthrough_model_from_path(path, endpoint_name),
+                    status_code=response.status_code,
+                    original_tokens=input_tokens,
+                    optimized_tokens=input_tokens,
+                    output_tokens=output_tokens,
                     tokens_saved=0,
-                    attempted_input_tokens=0,
+                    attempted_input_tokens=input_tokens,
+                    cache_read_tokens=cache_read_tokens,
+                    cache_write_tokens=cache_write_tokens,
+                    uncached_input_tokens=uncached_input_tokens,
                     total_latency_ms=latency_ms,
                     tags=tags,
                     client=client,
@@ -5699,7 +7518,188 @@ class OpenAIHandlerMixin:
             )
 
         return Response(
-            content=response.content,
+            content=response_content,
             status_code=response.status_code,
             headers=response_headers,
+        )
+
+    async def _handle_streaming_passthrough(
+        self,
+        request: Request,
+        base_url: str,
+        endpoint_name: str,
+        provider: str,
+    ) -> Response:
+        """Stream pass-through responses without buffering the upstream body."""
+        from fastapi.responses import Response, StreamingResponse
+
+        from headroom.proxy.helpers import MAX_SSE_BUFFER_SIZE
+
+        start_time = time.time()
+        path = request.url.path
+        url = build_copilot_upstream_url(base_url, path)
+        if request.url.query:
+            url = f"{url}?{request.url.query}"
+
+        headers = dict(request.headers.items())
+        headers.pop("host", None)
+        headers.pop("accept-encoding", None)
+        client = classify_client(headers)
+        tags = extract_tags(headers)
+
+        from headroom.proxy.helpers import _strip_internal_headers, log_outbound_headers
+
+        _pre_strip_count_pt = sum(1 for k in headers if k.lower().startswith("x-headroom-"))
+        headers = _strip_internal_headers(headers)
+        log_outbound_headers(
+            forwarder="streaming_passthrough",
+            stripped_count=_pre_strip_count_pt,
+            request_id=None,
+        )
+
+        body = await request.body()
+        headers = await apply_copilot_api_auth(headers, url=url)
+        request_id = await self._next_request_id()
+        stream_provider = "gemini" if provider == "vertex:google" else "anthropic"
+        stream_state: dict[str, Any] = {
+            "input_tokens": None,
+            "output_tokens": None,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_creation_ephemeral_5m_input_tokens": 0,
+            "cache_creation_ephemeral_1h_input_tokens": 0,
+            "total_bytes": 0,
+            "sse_buffer": bytearray(),
+            "ttfb_ms": None,
+        }
+
+        assert self.http_client is not None, "http_client must be initialized before streaming"
+        try:
+            upstream_request = self.http_client.build_request(
+                request.method,
+                url,
+                headers=headers,
+                content=body,
+            )
+            upstream_response = await self.http_client.send(upstream_request, stream=True)
+        except (httpx.ConnectError, httpx.TimeoutException) as e:
+            logger.warning(
+                "Streaming passthrough failed before upstream response: %s %s -> %s: %s",
+                request.method,
+                path,
+                url,
+                e,
+            )
+            return Response(
+                content=json.dumps(
+                    {
+                        "error": {
+                            "type": "connection_error",
+                            "message": f"Failed to connect to upstream API: {e}",
+                        }
+                    }
+                ),
+                status_code=502,
+                media_type="application/json",
+            )
+
+        response_headers = _sanitize_forwarded_response_headers(
+            upstream_response.headers,
+            "transfer-encoding",
+            "connection",
+        )
+
+        if upstream_response.status_code >= 400:
+            try:
+                error_content = await upstream_response.aread()
+            finally:
+                await upstream_response.aclose()
+            return Response(
+                content=error_content,
+                status_code=upstream_response.status_code,
+                headers=response_headers,
+            )
+
+        def _absorb_usage(usage: dict[str, int] | None) -> None:
+            if not usage:
+                return
+            if "input_tokens" in usage:
+                stream_state["input_tokens"] = usage["input_tokens"]
+            if "output_tokens" in usage:
+                stream_state["output_tokens"] = usage["output_tokens"]
+            if "cache_read_input_tokens" in usage:
+                stream_state["cache_read_input_tokens"] = usage["cache_read_input_tokens"]
+            if "cache_creation_input_tokens" in usage:
+                stream_state["cache_creation_input_tokens"] = usage["cache_creation_input_tokens"]
+            if "cache_creation_ephemeral_5m_input_tokens" in usage:
+                stream_state["cache_creation_ephemeral_5m_input_tokens"] = usage[
+                    "cache_creation_ephemeral_5m_input_tokens"
+                ]
+            if "cache_creation_ephemeral_1h_input_tokens" in usage:
+                stream_state["cache_creation_ephemeral_1h_input_tokens"] = usage[
+                    "cache_creation_ephemeral_1h_input_tokens"
+                ]
+
+        async def generate():
+            try:
+                async with contextlib.aclosing(upstream_response) as response:
+                    async for chunk in response.aiter_bytes():
+                        if stream_state["ttfb_ms"] is None:
+                            stream_state["ttfb_ms"] = (time.time() - start_time) * 1000
+                        stream_state["total_bytes"] += len(chunk)
+                        stream_state["sse_buffer"].extend(chunk)
+                        if len(stream_state["sse_buffer"]) > MAX_SSE_BUFFER_SIZE:
+                            tail = bytes(stream_state["sse_buffer"][-MAX_SSE_BUFFER_SIZE // 2 :])
+                            stream_state["sse_buffer"] = bytearray(tail)
+
+                        _absorb_usage(
+                            self._parse_sse_usage_from_buffer(stream_state, stream_provider)
+                        )
+                        yield chunk
+            finally:
+                buf = stream_state["sse_buffer"]
+                if len(buf) > 0:
+                    buf.extend(b"\n\n")
+                    _absorb_usage(self._parse_sse_usage_from_buffer(stream_state, stream_provider))
+
+                input_tokens = stream_state["input_tokens"] or 0
+                output_tokens = stream_state["output_tokens"] or 0
+                cache_read_tokens = stream_state["cache_read_input_tokens"] or 0
+                cache_write_tokens = stream_state["cache_creation_input_tokens"] or 0
+                uncached_input_tokens = max(
+                    0,
+                    input_tokens - cache_read_tokens - cache_write_tokens,
+                )
+                await self._record_request_outcome(
+                    RequestOutcome(
+                        request_id=request_id,
+                        provider=provider,
+                        model=_passthrough_model_from_path(path, endpoint_name),
+                        original_tokens=input_tokens,
+                        optimized_tokens=input_tokens,
+                        output_tokens=output_tokens,
+                        tokens_saved=0,
+                        attempted_input_tokens=input_tokens,
+                        cache_read_tokens=cache_read_tokens,
+                        cache_write_tokens=cache_write_tokens,
+                        cache_write_5m_tokens=stream_state[
+                            "cache_creation_ephemeral_5m_input_tokens"
+                        ],
+                        cache_write_1h_tokens=stream_state[
+                            "cache_creation_ephemeral_1h_input_tokens"
+                        ],
+                        uncached_input_tokens=uncached_input_tokens,
+                        total_latency_ms=(time.time() - start_time) * 1000,
+                        ttfb_ms=stream_state["ttfb_ms"] or 0,
+                        tags=tags,
+                        client=client,
+                    )
+                )
+
+        media_type = upstream_response.headers.get("content-type") or "text/event-stream"
+        return StreamingResponse(
+            generate(),
+            status_code=upstream_response.status_code,
+            headers=response_headers,
+            media_type=media_type,
         )

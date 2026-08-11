@@ -9,19 +9,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+import headroom.proxy.handlers.openai as openai_module
 from headroom.proxy.handlers.openai import OpenAIHandlerMixin
-from headroom.proxy.helpers import COMPRESSION_TIMEOUT_SECONDS
 from headroom.proxy.ws_session_registry import WebSocketSessionRegistry
 
 # ---------------------------------------------------------------------------
 # Test doubles
 # ---------------------------------------------------------------------------
+
+
+class _TokenCounter:
+    def count_text(self, text: str) -> int:
+        return len(text.split())
 
 
 class _DummyMetrics:
@@ -33,6 +39,7 @@ class _DummyMetrics:
         self.stage_timings: list[tuple[str, dict[str, float]]] = []
         self.termination_causes: list[str] = []
         self.recorded_requests: list[dict] = []
+        self.codex_ws_frames: list[dict] = []
 
     async def record_request(self, **kwargs):  # pragma: no cover
         self.recorded_requests.append(dict(kwargs))
@@ -58,6 +65,9 @@ class _DummyMetrics:
         self.ws_session_durations.append(duration_ms)
         self.termination_causes.append(cause)
 
+    def record_codex_ws_frame(self, **kwargs) -> None:
+        self.codex_ws_frames.append(dict(kwargs))
+
 
 class _DummyOpenAIHandler(OpenAIHandlerMixin):
     OPENAI_API_URL = "https://api.openai.com"
@@ -73,7 +83,10 @@ class _DummyOpenAIHandler(OpenAIHandlerMixin):
             connect_timeout_seconds=10,
         )
         self.usage_reporter = None
-        self.openai_provider = SimpleNamespace(get_context_limit=lambda model: 128_000)
+        self.openai_provider = SimpleNamespace(
+            get_context_limit=lambda model: 128_000,
+            get_token_counter=lambda model: _TokenCounter(),
+        )
         self.openai_pipeline = SimpleNamespace(apply=MagicMock())
         self.anthropic_backend = None
         self.cost_tracker = None
@@ -119,24 +132,31 @@ class _FakeWebSocket:
         self,
         frames: list[str] | None = None,
         *,
+        headers: dict[str, str] | None = None,
         disconnect_after_n_sends: int | None = None,
         hold_after_initial: bool = False,
+        call_log: list[str] | None = None,
     ) -> None:
-        self.headers = {"authorization": "Bearer test"}
+        self.headers = dict(headers or {"authorization": "Bearer test"})
         self._frames = list(frames or [])
         self._hold_after_initial = hold_after_initial
         self._disconnect_after_n_sends = disconnect_after_n_sends
         self.sent_text: list[str] = []
         self.sent_bytes: list[bytes] = []
         self.accepted_subprotocol: str | None = None
+        self.accepted_headers: list[tuple[bytes, bytes]] | None = None
         self.closed = False
         self.close_code: int | None = None
+        self._call_log = call_log
         # "client" can trip this event to simulate mid-stream disconnect.
         self._disconnect_event = asyncio.Event()
         self.client = SimpleNamespace(host="127.0.0.1", port=12345)
 
-    async def accept(self, subprotocol=None) -> None:
+    async def accept(self, subprotocol=None, headers=None) -> None:
         self.accepted_subprotocol = subprotocol
+        self.accepted_headers = list(headers) if headers is not None else None
+        if self._call_log is not None:
+            self._call_log.append("accept")
 
     async def receive_text(self) -> str:
         if self._frames:
@@ -169,6 +189,26 @@ class _FakeWebSocket:
         self._disconnect_event.set()
 
 
+class _FakeHeaders:
+    """Minimal stand-in for websockets' handshake ``Headers``.
+
+    Exposes both ``raw_items()`` (preferred by the production header
+    extractor to survive duplicate names like ``set-cookie``) and
+    ``items()``.
+    """
+
+    def __init__(self, pairs) -> None:
+        if isinstance(pairs, dict):
+            pairs = list(pairs.items())
+        self._pairs = [(str(k), str(v)) for k, v in pairs]
+
+    def raw_items(self):
+        return list(self._pairs)
+
+    def items(self):
+        return list(self._pairs)
+
+
 class _FakeUpstream:
     """Upstream that streams scripted events then optionally blocks.
 
@@ -187,12 +227,16 @@ class _FakeUpstream:
         *,
         hold_after_events: bool = False,
         raise_mid_stream: Exception | None = None,
+        response_headers=None,
     ) -> None:
         self._events = list(events)
         self._hold_after_events = hold_after_events
         self._raise_mid_stream = raise_mid_stream
         self.sent: list[str] = []
         self.closed = False
+        # Mirror websockets' ClientConnection.response.headers, which is the
+        # only place OpenAI delivers the Codex x-codex-* subscription window.
+        self.response = SimpleNamespace(headers=_FakeHeaders(response_headers or []))
 
     async def __aenter__(self) -> _FakeUpstream:
         return self
@@ -219,9 +263,32 @@ class _FakeUpstream:
             await asyncio.Event().wait()
 
 
-def _make_fake_websockets_module(upstream: _FakeUpstream):
+def _make_fake_websockets_module(
+    upstream: _FakeUpstream | None,
+    *,
+    call_log: list[str] | None = None,
+    connect_calls: list[tuple[tuple, dict]] | None = None,
+    connect_error: Exception | None = None,
+):
+    """Build a fake ``websockets`` module.
+
+    Production now does ``upstream = await websockets.connect(...)`` (then
+    ``async with upstream``), so ``connect`` must return an awaitable that
+    resolves to the connection. ``connect_error`` makes the await raise to
+    simulate an upstream handshake failure.
+    """
     module = MagicMock()
-    module.connect = MagicMock(return_value=upstream)
+
+    async def _connect(*args, **kwargs):
+        if call_log is not None:
+            call_log.append("connect")
+        if connect_calls is not None:
+            connect_calls.append((args, dict(kwargs)))
+        if connect_error is not None:
+            raise connect_error
+        return upstream
+
+    module.connect = _connect
     module.Subprotocol = str
     return module
 
@@ -235,13 +302,165 @@ def _first_frame() -> str:
     )
 
 
+def _codex_lite_headers(*, chatgpt: bool) -> dict[str, str]:
+    headers = {
+        "authorization": "Bearer test",
+        "X-OpenAI-Internal-Codex-Responses-Lite": "true",
+        "X-OpenAI-Debug": "keep-me",
+    }
+    if chatgpt:
+        headers["ChatGPT-Account-ID"] = "acct-123"
+    return headers
+
+
+@pytest.mark.asyncio
+async def test_ws_first_frame_output_shaper_rewrites_without_compression(monkeypatch):
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.setenv("HEADROOM_VERBOSITY_LEVEL", "2")
+    monkeypatch.delenv("HEADROOM_OUTPUT_HOLDOUT", raising=False)
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps(
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "r_1",
+                    "usage": {"input_tokens": 10, "output_tokens": 1},
+                },
+            }
+        ),
+    ]
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+    client_ws = _FakeWebSocket(frames=[_first_frame()])
+    handler = _DummyOpenAIHandler()
+    handler.config.optimize = False
+    outcomes = []
+
+    async def _record_request_outcome(outcome):
+        outcomes.append(outcome)
+
+    handler._record_request_outcome = _record_request_outcome
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    sent = json.loads(upstream.sent[0])
+    payload = sent["response"]
+    assert "<headroom_output_shaping>" in payload["instructions"]
+    assert payload["text"]["verbosity"] == "low"
+    assert any(t == "output_shaper:verbosity:L2" for t in outcomes[-1].transforms_applied)
+
+
+@pytest.mark.asyncio
+async def test_ws_output_shaper_stratum_uses_frame_input_tokens(monkeypatch):
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.setenv("HEADROOM_VERBOSITY_LEVEL", "2")
+    long_input = " ".join(f"word{i}" for i in range(2500))
+    first_frame = json.dumps(
+        {
+            "type": "response.create",
+            "response": {"model": "gpt-5.4", "input": long_input},
+        }
+    )
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps(
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "r_1",
+                    "usage": {"input_tokens": 3000, "output_tokens": 1},
+                },
+            }
+        ),
+    ]
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+    client_ws = _FakeWebSocket(frames=[first_frame])
+    handler = _DummyOpenAIHandler()
+    outcomes = []
+
+    async def _record_request_outcome(outcome):
+        outcomes.append(outcome)
+
+    handler._record_request_outcome = _record_request_outcome
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    transforms = outcomes[-1].transforms_applied
+    assert any(t.startswith("output_shaper:stratum:gpt|new_user_ask|s|") for t in transforms)
+    assert not any(t.startswith("output_shaper:stratum:gpt|new_user_ask|xs|") for t in transforms)
+
+
+@pytest.mark.asyncio
+async def test_ws_output_shaper_respects_bypass(monkeypatch):
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+    ]
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+    first = _first_frame()
+    client_ws = _FakeWebSocket(frames=[first])
+    client_ws.headers = {
+        "authorization": "Bearer test",
+        "x-headroom-bypass": "true",
+    }
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert upstream.sent[0] == first
+
+
+@pytest.mark.asyncio
+async def test_ws_output_shaper_holdout_labels_without_rewrite(monkeypatch):
+    monkeypatch.setenv("HEADROOM_OUTPUT_SHAPER", "1")
+    monkeypatch.setenv("HEADROOM_OUTPUT_HOLDOUT", "1")
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps(
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "r_1",
+                    "usage": {"input_tokens": 10, "output_tokens": 1},
+                },
+            }
+        ),
+    ]
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+    first = _first_frame()
+    client_ws = _FakeWebSocket(frames=[first])
+    handler = _DummyOpenAIHandler()
+    outcomes = []
+
+    async def _record_request_outcome(outcome):
+        outcomes.append(outcome)
+
+    handler._record_request_outcome = _record_request_outcome
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert upstream.sent[0] == first
+    transforms = outcomes[-1].transforms_applied
+    assert any(t.startswith("output_shaper:control:") for t in transforms)
+    assert not any(t == "output_shaper:verbosity:L2" for t in transforms)
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_ws_first_frame_compression_uses_bounded_executor():
+async def test_ws_first_frame_compression_uses_bounded_executor(monkeypatch):
     """Codex WS compression must not run synchronously on the event loop."""
     upstream_events = [
         json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
@@ -253,6 +472,12 @@ async def test_ws_first_frame_compression_uses_bounded_executor():
     client_ws = _FakeWebSocket(frames=[_first_frame()])
     handler = _DummyOpenAIHandler()
     handler.config.optimize = True
+    monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
+    expected_timeout = getattr(
+        openai_module,
+        "_CODEX_WS_COMPRESSION_TIMEOUT_SECONDS",
+        5.0,
+    )
     handler._compress_openai_responses_payload = MagicMock(
         return_value=(
             {"model": "gpt-5.4", "input": "hi"},
@@ -269,8 +494,144 @@ async def test_ws_first_frame_compression_uses_bounded_executor():
         await handler.handle_openai_responses_ws(client_ws)
 
     assert handler.compression_executor_calls == 1
-    assert handler.compression_executor_timeouts == [COMPRESSION_TIMEOUT_SECONDS]
+    assert handler.compression_executor_timeouts == [expected_timeout]
     handler._compress_openai_responses_payload.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_ws_first_frame_timeout_uses_timeout_reason(caplog, monkeypatch):
+    """Codex WS compression timeout must stay bounded and visible."""
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+    ]
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+
+    client_ws = _FakeWebSocket(frames=[_first_frame()])
+    handler = _DummyOpenAIHandler()
+    handler.config.optimize = True
+    monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
+    monkeypatch.setattr(
+        openai_module,
+        "_CODEX_WS_COMPRESSION_TIMEOUT_SECONDS",
+        0.01,
+        raising=False,
+    )
+
+    async def _timeout_run(fn, *, timeout: float):
+        handler.compression_executor_calls += 1
+        handler.compression_executor_timeouts.append(timeout)
+        raise asyncio.TimeoutError("simulated timeout")
+
+    handler._run_compression_in_executor = _timeout_run  # type: ignore[method-assign]
+    caplog.set_level(logging.INFO, logger="headroom.proxy")
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert handler.compression_executor_timeouts == [0.01]
+    assert "reason=compression_timeout" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ws_first_frame_non_timeout_exception_keeps_generic_reason(
+    caplog,
+    monkeypatch,
+):
+    """Codex WS non-timeout compression failures still log the generic reason."""
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+    ]
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+
+    client_ws = _FakeWebSocket(frames=[_first_frame()])
+    handler = _DummyOpenAIHandler()
+    handler.config.optimize = True
+    monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
+    monkeypatch.setattr(
+        openai_module,
+        "_CODEX_WS_COMPRESSION_TIMEOUT_SECONDS",
+        0.01,
+        raising=False,
+    )
+
+    async def _error_run(fn, *, timeout: float):
+        handler.compression_executor_calls += 1
+        handler.compression_executor_timeouts.append(timeout)
+        raise RuntimeError("simulated failure")
+
+    handler._run_compression_in_executor = _error_run  # type: ignore[method-assign]
+    caplog.set_level(logging.INFO, logger="headroom.proxy")
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert handler.compression_executor_timeouts == [0.01]
+    assert "reason=compression_exception" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ws_later_frame_timeout_records_failed_frame(caplog, monkeypatch):
+    """Later Codex WS compression timeout records failed frame metrics."""
+    second_frame = _first_frame()
+    upstream = _FakeUpstream([], hold_after_events=True)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame(), second_frame],
+        hold_after_initial=True,
+    )
+    handler = _DummyOpenAIHandler()
+    handler.config.optimize = True
+    monkeypatch.setattr(openai_module, "COMPRESSION_TIMEOUT_SECONDS", 30.0)
+    monkeypatch.setattr(
+        openai_module,
+        "_CODEX_WS_COMPRESSION_TIMEOUT_SECONDS",
+        0.01,
+        raising=False,
+    )
+
+    def _noop_compress(payload, *, model, request_id, timing=None):
+        return payload, False, 0, [], "test_noop", 10, 10, 0
+
+    calls = 0
+
+    async def _run(fn, *, timeout: float):
+        nonlocal calls
+        calls += 1
+        handler.compression_executor_calls += 1
+        handler.compression_executor_timeouts.append(timeout)
+        if calls == 2:
+            raise asyncio.TimeoutError("simulated later-frame timeout")
+        return fn()
+
+    async def _trigger() -> None:
+        await asyncio.sleep(0.05)
+        client_ws.trigger_disconnect()
+
+    handler._compress_openai_responses_payload = _noop_compress  # type: ignore[method-assign]
+    handler._run_compression_in_executor = _run  # type: ignore[method-assign]
+    caplog.set_level(logging.INFO, logger="headroom.proxy")
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        trigger_task = asyncio.create_task(_trigger())
+        try:
+            await asyncio.wait_for(handler.handle_openai_responses_ws(client_ws), timeout=2.0)
+        finally:
+            trigger_task.cancel()
+            try:
+                await trigger_task
+            except asyncio.CancelledError:
+                pass
+
+    failed_frames = [frame for frame in handler.metrics.codex_ws_frames if frame.get("failed")]
+    assert handler.compression_executor_timeouts == [0.01, 0.01]
+    assert upstream.sent[-1] == second_frame
+    assert failed_frames and failed_frames[-1]["elapsed_ms"] > 0
+    assert "reason=compression_timeout" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -572,17 +933,7 @@ async def test_upstream_connect_failure_still_deregisters_cleanly():
     registered+deregistered cleanly (or never registered). Either way,
     no leak.
     """
-
-    class _BoomUpstream:
-        async def __aenter__(self):
-            raise RuntimeError("upstream refused")
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return None
-
-    fake_ws_mod = MagicMock()
-    fake_ws_mod.connect = MagicMock(return_value=_BoomUpstream())
-    fake_ws_mod.Subprotocol = str
+    fake_ws_mod = _make_fake_websockets_module(None, connect_error=RuntimeError("upstream refused"))
 
     client_ws = _FakeWebSocket(frames=[_first_frame()])
     handler = _DummyOpenAIHandler()
@@ -595,6 +946,251 @@ async def test_upstream_connect_failure_still_deregisters_cleanly():
     with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
         await handler.handle_openai_responses_ws(client_ws)
 
+    assert handler.ws_sessions.active_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_ws_connect_failure_falls_back_to_http():
+    """When every upstream connect attempt fails, the client is still
+    accepted (with no x-codex-* headers, since there is no upstream
+    window) and the request is served via the HTTP POST fallback with
+    the client's first frame. Preserves the pre-reorder WS-upgrade-
+    failure behaviour.
+    """
+    fake_ws_mod = _make_fake_websockets_module(
+        None, connect_error=RuntimeError("HTTP 500 from upstream")
+    )
+
+    first = _first_frame()
+    client_ws = _FakeWebSocket(frames=[first])
+    handler = _DummyOpenAIHandler()
+
+    fallback_calls: list[tuple] = []
+
+    async def _fallback(websocket, body, first_msg_raw, upstream_headers, request_id):
+        fallback_calls.append((body, first_msg_raw))
+
+    handler._ws_http_fallback = _fallback  # type: ignore[assignment]
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    # Client was accepted with no upstream window to forward.
+    assert client_ws.accepted_headers is None
+    # Fallback ran with the first frame.
+    assert len(fallback_calls) == 1
+    _body, _first_raw = fallback_calls[0]
+    assert _first_raw == first
+    assert _body == json.loads(first)
+    # Clean teardown.
+    assert handler.ws_sessions.active_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_ws_codex_responses_lite_header_is_not_forwarded_upstream():
+    """The WS upstream handshake must drop the Codex lite header only."""
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+    ]
+    connect_calls: list[tuple[tuple, dict]] = []
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream, connect_calls=connect_calls)
+
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers=_codex_lite_headers(chatgpt=True),
+    )
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert len(connect_calls) == 1
+    connect_args, connect_kwargs = connect_calls[0]
+    assert connect_args[0] == "wss://chatgpt.com/backend-api/codex/responses"
+    forwarded_headers = connect_kwargs["additional_headers"]
+    assert "X-OpenAI-Internal-Codex-Responses-Lite" not in forwarded_headers
+    assert forwarded_headers["ChatGPT-Account-ID"] == "acct-123"
+    assert forwarded_headers["X-OpenAI-Debug"] == "keep-me"
+
+
+@pytest.mark.asyncio
+async def test_ws_codex_responses_lite_header_is_not_forwarded_to_fallback():
+    """HTTP fallback must inherit the sanitized upstream header copy."""
+    fake_ws_mod = _make_fake_websockets_module(
+        None,
+        connect_error=RuntimeError("HTTP 500 from upstream"),
+    )
+
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers=_codex_lite_headers(chatgpt=True),
+    )
+    handler = _DummyOpenAIHandler()
+
+    fallback_calls: list[dict[str, str]] = []
+
+    async def _fallback(websocket, body, first_msg_raw, upstream_headers, request_id):
+        fallback_calls.append(dict(upstream_headers))
+
+    handler._ws_http_fallback = _fallback  # type: ignore[assignment]
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert len(fallback_calls) == 1
+    forwarded_headers = fallback_calls[0]
+    assert "X-OpenAI-Internal-Codex-Responses-Lite" not in forwarded_headers
+    assert forwarded_headers["ChatGPT-Account-ID"] == "acct-123"
+    assert forwarded_headers["X-OpenAI-Debug"] == "keep-me"
+
+
+@pytest.mark.asyncio
+async def test_ws_without_codex_lite_preserves_adjacent_headers_and_api_key_route():
+    """Requests without the lite header keep adjacent OpenAI headers intact."""
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+    ]
+    connect_calls: list[tuple[tuple, dict]] = []
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream, connect_calls=connect_calls)
+
+    client_ws = _FakeWebSocket(
+        frames=[_first_frame()],
+        headers={
+            "authorization": "Bearer test",
+            "OpenAI-Beta": "responses=v1",
+            "X-OpenAI-Debug": "keep-me",
+        },
+    )
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert len(connect_calls) == 1
+    connect_args, connect_kwargs = connect_calls[0]
+    assert connect_args[0] == "wss://api.openai.com/v1/responses"
+    forwarded_headers = connect_kwargs["additional_headers"]
+    assert "responses=v1" in forwarded_headers["OpenAI-Beta"]
+    assert "responses_websockets=2026-02-06" in forwarded_headers["OpenAI-Beta"]
+    assert forwarded_headers["X-OpenAI-Debug"] == "keep-me"
+    assert "ChatGPT-Account-ID" not in forwarded_headers
+
+
+@pytest.mark.asyncio
+async def test_ws_connect_happens_before_accept():
+    """The upstream connect must complete before the client 101 is sent,
+    so OpenAI's x-codex-* handshake headers are available to attach.
+    """
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+    ]
+    call_log: list[str] = []
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream, call_log=call_log)
+
+    client_ws = _FakeWebSocket(frames=[_first_frame()], call_log=call_log)
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert "connect" in call_log and "accept" in call_log
+    assert call_log.index("connect") < call_log.index("accept"), (
+        f"connect must precede accept, got {call_log}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_ws_forwards_codex_headers_to_client_accept():
+    """OpenAI's x-codex-* subscription window from the upstream WS
+    handshake must be forwarded onto the client-facing 101 (and only
+    that subset — never set-cookie/authorization), and Python /stats
+    state must be refreshed.
+    """
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+    ]
+    # Include duplicate set-cookie to ensure raw_items() is used (a plain
+    # dict-style .items() on real websockets Headers raises on dupes).
+    handshake_headers = [
+        ("x-codex-primary-used-percent", "42"),
+        ("X-Codex-Primary-Window-Minutes", "300"),
+        ("set-cookie", "a=1"),
+        ("set-cookie", "b=2"),
+        ("authorization", "Bearer leak"),
+    ]
+    upstream = _FakeUpstream(upstream_events, response_headers=handshake_headers)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+
+    client_ws = _FakeWebSocket(frames=[_first_frame()])
+    handler = _DummyOpenAIHandler()
+
+    captured: dict = {}
+
+    def _fake_state():
+        class _S:
+            def update_from_headers(self, headers):
+                captured.update(headers)
+
+        return _S()
+
+    with (
+        patch.dict(sys.modules, {"websockets": fake_ws_mod}),
+        patch(
+            "headroom.subscription.codex_rate_limits.get_codex_rate_limit_state",
+            _fake_state,
+        ),
+    ):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert client_ws.accepted_headers is not None
+    names = {name.decode("latin-1").lower() for name, _ in client_ws.accepted_headers}
+    assert names == {"x-codex-primary-used-percent", "x-codex-primary-window-minutes"}
+    assert "set-cookie" not in names
+    assert "authorization" not in names
+    # Original-case names preserved on the wire.
+    sent = {name.decode("latin-1") for name, _ in client_ws.accepted_headers}
+    assert "X-Codex-Primary-Window-Minutes" in sent
+    # Python /stats state refreshed with the same x-codex-* subset.
+    assert captured == {
+        "x-codex-primary-used-percent": "42",
+        "X-Codex-Primary-Window-Minutes": "300",
+    }
+
+
+@pytest.mark.asyncio
+async def test_ws_first_frame_timeout_after_connect_closes_upstream():
+    """If the client never sends its first frame after we connected, the
+    upstream WS must be closed (no leak) and the session deregistered.
+    """
+    upstream = _FakeUpstream([], hold_after_events=True)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+
+    # No frames + hold => receive_text blocks until disconnect; we force a
+    # short first-frame timeout so the handler hits the timeout branch.
+    client_ws = _FakeWebSocket(frames=[], hold_after_initial=True)
+    handler = _DummyOpenAIHandler()
+
+    with (
+        patch.dict(sys.modules, {"websockets": fake_ws_mod}),
+        patch(
+            "headroom.proxy.handlers.openai.WS_FIRST_FRAME_TIMEOUT_SECONDS",
+            0.05,
+        ),
+    ):
+        await asyncio.wait_for(
+            handler.handle_openai_responses_ws(client_ws),
+            timeout=2.0,
+        )
+
+    assert upstream.closed, "upstream not closed on first-frame timeout"
+    assert client_ws.closed and client_ws.close_code == 1001
     assert handler.ws_sessions.active_count() == 0
 
 
@@ -624,3 +1220,67 @@ async def test_many_concurrent_sessions_cleanly_drained():
         if (t.get_name() or "").startswith("codex-ws-") and not t.done()
     ]
     assert leaked == []
+
+
+@pytest.mark.asyncio
+async def test_ws_upstream_connect_allows_large_frames_and_no_pong_deadline():
+    """The upstream WS must accept arbitrarily large frames and never impose a
+    pong deadline.
+
+    Image-generation turns expose two failure modes the relay was previously
+    blind to: (1) the render phase goes silent for 20-60s with no data frames,
+    so a 20s pong deadline false-kills the healthy upstream mid-render; and
+    (2) the finished image arrives inline as a single base64 frame larger than
+    the websockets default 1 MiB cap, raising ``PayloadTooBig`` just as it
+    lands. Pin the connect kwargs so neither regresses.
+    """
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+    ]
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+
+    captured: dict = {}
+    inner_connect = fake_ws_mod.connect
+
+    async def _capturing_connect(*args, **kwargs):
+        captured.update(kwargs)
+        return await inner_connect(*args, **kwargs)
+
+    fake_ws_mod.connect = _capturing_connect
+
+    client_ws = _FakeWebSocket(frames=[_first_frame()])
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    assert captured.get("max_size") is None, "upstream frame size must be uncapped"
+    assert captured.get("ping_timeout") is None, "upstream must not impose a pong deadline"
+
+
+@pytest.mark.asyncio
+async def test_ws_recognized_client_with_real_path_is_not_restamped():
+    """A WS caller that already classifies on a real request path is not stamped."""
+    upstream_events = [
+        json.dumps({"type": "response.created", "response": {"id": "r_1"}}),
+        json.dumps({"type": "response.completed", "response": {"id": "r_1"}}),
+    ]
+    upstream = _FakeUpstream(upstream_events)
+    fake_ws_mod = _make_fake_websockets_module(upstream)
+
+    client_ws = _FakeWebSocket(frames=[_first_frame()])
+    # A non-empty url path (so the handler does not fall back to the default)
+    # and a recognized codex UA (so should_stamp_codex_client returns False).
+    client_ws.url = SimpleNamespace(path="/v1/responses")
+    client_ws.headers = {"authorization": "Bearer test", "user-agent": "codex-cli/0.5"}
+    handler = _DummyOpenAIHandler()
+
+    with patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+        await handler.handle_openai_responses_ws(client_ws)
+
+    # The forwarded handshake headers must not carry a proxy-injected x-client:
+    # the caller already self-identifies via its User-Agent.
+    assert "x-client" not in {k.lower() for k in client_ws.headers}
+    assert handler.ws_sessions.active_count() == 0
