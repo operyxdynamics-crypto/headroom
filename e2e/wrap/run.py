@@ -14,13 +14,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 REPO_ROOT = Path("/workspace")
 PLUGIN_DIR = REPO_ROOT / "plugins" / "openclaw"
 SDK_DIR = REPO_ROOT / "sdk" / "typescript"
-RTK_MARKER = "<!-- headroom:rtk-instructions -->"
 PROXY_PORT = 28887
 CODEX_PORT = 28888
 AIDER_PORT = 28889
@@ -34,6 +34,7 @@ CLINE_PORT = 28892
 CONTINUE_PORT = 28893
 GOOSE_PORT = 28894
 OPENHANDS_PORT = 28895
+OPENCODE_PORT = 28896
 
 
 def log(message: str) -> None:
@@ -224,7 +225,13 @@ def create_shims(shim_dir: Path) -> None:
             "cwd": os.getcwd(),
             "env": {
                 key: os.environ.get(key)
-                for key in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "ANTHROPIC_BASE_URL")
+                for key in (
+                    "OPENAI_BASE_URL",
+                    "OPENAI_API_BASE",
+                    "ANTHROPIC_BASE_URL",
+                    "CODEX_HOME",
+                    "OPENCODE_CONFIG_CONTENT",
+                )
                 if os.environ.get(key) is not None
             },
         }
@@ -275,7 +282,13 @@ def create_shims(shim_dir: Path) -> None:
             "cwd": os.getcwd(),
             "env": {
                 key: os.environ.get(key)
-                for key in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "ANTHROPIC_BASE_URL")
+                for key in (
+                    "OPENAI_BASE_URL",
+                    "OPENAI_API_BASE",
+                    "ANTHROPIC_BASE_URL",
+                    "CODEX_HOME",
+                    "OPENCODE_CONFIG_CONTENT",
+                )
                 if os.environ.get(key) is not None
             },
         }
@@ -339,6 +352,13 @@ def create_shims(shim_dir: Path) -> None:
                 by_model.get(model_name) if isinstance(by_model, dict) else None
             )
 
+        codex_home = os.environ.get("CODEX_HOME")
+        if codex_home:
+            session_config = Path(codex_home) / "config.toml"
+            record["session_config"] = (
+                session_config.read_text(encoding="utf-8") if session_config.exists() else None
+            )
+
         record["probes"] = probes
 
         with (log_dir / f"{tool}.jsonl").open("a", encoding="utf-8") as handle:
@@ -347,24 +367,10 @@ def create_shims(shim_dir: Path) -> None:
         raise SystemExit(0)
         """
     )
-    rtk_shim = textwrap.dedent(
-        """\
-        #!/usr/bin/env python3
-        from __future__ import annotations
-
-        import sys
-
-        if "--version" in sys.argv:
-            print("rtk e2e-shim")
-        else:
-            print("rtk shim")
-        raise SystemExit(0)
-        """
-    )
     write_executable(shim_dir / "claude", generic_shim)
     write_executable(shim_dir / "codex", codex_shim)
     write_executable(shim_dir / "aider", generic_shim)
-    write_executable(shim_dir / "rtk", rtk_shim)
+    write_executable(shim_dir / "opencode", generic_shim)
 
 
 def start_mock_server(port: int) -> tuple[MockOpenAIServer, threading.Thread]:
@@ -547,52 +553,64 @@ def verify_codex_wrap(
         cwd=project_dir,
         timeout=120,
     )
-    project_agents = project_dir / "AGENTS.md"
-    global_agents = Path(base_env["HOME"]) / ".codex" / "AGENTS.md"
-    assert_true(project_agents.exists(), "Codex wrap should create project AGENTS.md")
-    assert_true(global_agents.exists(), "Codex wrap should create ~/.codex/AGENTS.md")
-    assert_true(RTK_MARKER in project_agents.read_text(encoding="utf-8"), "Missing RTK marker")
-    assert_true(
-        RTK_MARKER in global_agents.read_text(encoding="utf-8"), "Missing global RTK marker"
-    )
-
     config_path = Path(base_env["HOME"]) / ".codex" / "config.toml"
-    assert_true(config_path.exists(), "Codex wrap should create ~/.codex/config.toml")
-    config = config_path.read_text(encoding="utf-8")
     assert_true(
-        f'openai_base_url = "http://127.0.0.1:{port}/v1"' in config,
-        "Codex wrap should inject openai_base_url for subscription routing",
+        config_path.exists(),
+        "Codex wrap should persist its MCP setup in the durable Codex home",
+    )
+    durable_config = config_path.read_text(encoding="utf-8")
+    assert_true(
+        "[mcp_servers.headroom]" in durable_config,
+        "Codex wrap should persist the Headroom MCP server",
     )
     assert_true(
-        f'base_url = "http://127.0.0.1:{port}/v1"' in config,
-        "Codex wrap should inject the headroom provider base_url",
-    )
-    assert_true(
-        'env_key = "OPENAI_API_KEY"' not in config,
-        "Codex wrap should preserve OAuth and never inject env_key",
-    )
-    # Bug 3 (#406): requires_openai_auth must be absent from headroom provider blocks.
-    assert_true(
-        "requires_openai_auth" not in config,
-        "Codex wrap must NOT inject requires_openai_auth into the headroom provider block",
-    )
-    assert_true(
-        "supports_websockets = true" in config, "Codex wrap missing 'supports_websockets = true'"
+        'model_provider = "headroom"' not in durable_config
+        and "[model_providers.headroom]" not in durable_config
+        and "openai_base_url" not in durable_config,
+        "Codex wrap should keep proxy routing out of the durable config",
     )
 
     entries = read_jsonl(log_dir / "codex.jsonl")
     assert_true(len(entries) > 0, "Codex shim should have been invoked")
     env_vars = entries[-1]["env"]
+    session_home = env_vars.get("CODEX_HOME")
     assert_true(
-        env_vars.get("OPENAI_BASE_URL") == f"http://127.0.0.1:{port}/v1",
+        isinstance(session_home, str) and session_home,
+        "Codex wrap should launch the child with CODEX_HOME",
+    )
+    assert_true(
+        Path(session_home) == config_path.parent,
+        "Codex wrap should point the child at the durable ~/.codex home",
+    )
+    config = entries[-1].get("session_config")
+    assert_true(
+        isinstance(config, str) and config,
+        "Codex wrap should capture the durable config during launch",
+    )
+    project_prefix = f"/p/{quote(project_dir.name, safe='')}"
+    expected_base_url = f"http://127.0.0.1:{port}{project_prefix}/v1"
+    argv = entries[-1].get("argv")
+    assert_true(
+        isinstance(argv, list) and f'openai_base_url="{expected_base_url}"' in argv,
+        "Codex wrap should pass openai_base_url as a process-local override",
+    )
+    assert_true(
+        'env_key = "OPENAI_API_KEY"' not in config,
+        "Codex wrap should preserve OAuth and never inject env_key into the session config",
+    )
+    assert_true(
+        env_vars.get("OPENAI_BASE_URL") == expected_base_url,
         "Codex wrap should set OPENAI_BASE_URL",
     )
     assert_true(
         entries[-1]["probes"]
         == [
-            {"url": f"http://127.0.0.1:{port}/v1/models", "status": 200},
-            {"url": f"http://127.0.0.1:{port}/v1/chat/completions", "status": 200},
-            {"url": f"http://127.0.0.1:{port}/stats", "status": 200},
+            {"url": f"{expected_base_url}/models", "status": 200},
+            {"url": f"{expected_base_url}/chat/completions", "status": 200},
+            {
+                "url": f"http://127.0.0.1:{port}{project_prefix}/stats",
+                "status": 200,
+            },
         ],
         "Codex shim should prove OPENAI_BASE_URL points at a live proxy and that Headroom logged the wrapped message",
     )
@@ -644,29 +662,26 @@ def verify_aider_wrap(base_env: dict[str, str], project_dir: Path, log_dir: Path
         cwd=project_dir,
         timeout=120,
     )
-    conventions = project_dir / "CONVENTIONS.md"
-    assert_true(conventions.exists(), "Aider wrap should create CONVENTIONS.md")
-    assert_true(
-        RTK_MARKER in conventions.read_text(encoding="utf-8"),
-        "Aider wrap should inject RTK instructions",
-    )
-
     entries = read_jsonl(log_dir / "aider.jsonl")
     assert_true(len(entries) > 0, "Aider shim should have been invoked")
     env_vars = entries[-1]["env"]
+    # Aider cannot send custom headers, so its wrap embeds the launch
+    # directory as a /p/<name> base-URL prefix for per-project savings;
+    # the proxy strips it before routing, so the probes still succeed.
+    project_prefix = f"/p/{quote(project_dir.name, safe='')}"
     assert_true(
-        env_vars.get("OPENAI_API_BASE") == f"http://127.0.0.1:{port}/v1",
+        env_vars.get("OPENAI_API_BASE") == f"http://127.0.0.1:{port}{project_prefix}/v1",
         "Aider wrap should set OPENAI_API_BASE",
     )
     assert_true(
-        env_vars.get("ANTHROPIC_BASE_URL") == f"http://127.0.0.1:{port}",
+        env_vars.get("ANTHROPIC_BASE_URL") == f"http://127.0.0.1:{port}{project_prefix}",
         "Aider wrap should set ANTHROPIC_BASE_URL",
     )
     assert_true(
         entries[-1]["probes"]
         == [
-            {"url": f"http://127.0.0.1:{port}/v1/models", "status": 200},
-            {"url": f"http://127.0.0.1:{port}/health", "status": 200},
+            {"url": f"http://127.0.0.1:{port}{project_prefix}/v1/models", "status": 200},
+            {"url": f"http://127.0.0.1:{port}{project_prefix}/health", "status": 200},
         ],
         "Aider shim should prove both configured base URLs point at a live proxy",
     )
@@ -686,8 +701,10 @@ def verify_cursor_wrap(base_env: dict[str, str], project_dir: Path) -> None:
     )
     try:
         output = wait_for_output(proc, "Press Ctrl+C to stop the proxy.", timeout=30)
+        # Cursor setup lines embed the /p/<name> per-project prefix.
+        cursor_prefix = f"/p/{quote(project_dir.name, safe='')}"
         assert_true(
-            f"http://127.0.0.1:{port}/v1" in output,
+            f"http://127.0.0.1:{port}{cursor_prefix}/v1" in output,
             "Cursor wrap should print the OpenAI base URL override",
         )
         assert_true(
@@ -695,72 +712,52 @@ def verify_cursor_wrap(base_env: dict[str, str], project_dir: Path) -> None:
             "Cursor wrap should print the Anthropic base URL override",
         )
         wait_for_http(f"http://127.0.0.1:{port}/health", timeout=15)
-        cursorrules = project_dir / ".cursorrules"
-        assert_true(cursorrules.exists(), "Cursor wrap should create .cursorrules")
-        assert_true(
-            RTK_MARKER in cursorrules.read_text(encoding="utf-8"),
-            "Cursor wrap should inject RTK instructions",
-        )
     finally:
         stop_process(proc)
 
 
 def verify_cline_wrap(base_env: dict[str, str], project_dir: Path) -> None:
-    """Smoke test: `wrap cline --prepare-only` writes RTK guidance to .clinerules."""
+    """Smoke test: `wrap cline --prepare-only` exits clean.
+
+    These three wraps used to be verified by the hint-file guidance they wrote.
+    With the CLI context tools removed they produce no on-disk artifact, so the
+    remaining assertion is that the prepare path still runs without crashing —
+    ``run`` raises on a non-zero exit.
+    """
     run(
         ["headroom", "wrap", "cline", "--prepare-only", "--port", str(CLINE_PORT)],
         env=base_env,
         cwd=project_dir,
         timeout=60,
     )
-    clinerules = project_dir / ".clinerules"
-    assert_true(clinerules.exists(), "Cline wrap should create .clinerules")
-    assert_true(
-        RTK_MARKER in clinerules.read_text(encoding="utf-8"),
-        "Cline wrap should inject RTK instructions",
-    )
 
 
 def verify_continue_wrap(base_env: dict[str, str], project_dir: Path) -> None:
-    """Smoke test: `wrap continue --prepare-only` injects RTK into .continue/config.json."""
+    """Smoke test: `wrap continue --prepare-only` exits clean (see verify_cline_wrap)."""
     run(
         ["headroom", "wrap", "continue", "--prepare-only", "--port", str(CONTINUE_PORT)],
         env=base_env,
         cwd=project_dir,
         timeout=60,
     )
-    config_file = project_dir / ".continue" / "config.json"
-    assert_true(config_file.exists(), "Continue wrap should create .continue/config.json")
-    data = json.loads(config_file.read_text(encoding="utf-8"))
-    system_message = data.get("systemMessage", "")
-    assert_true(
-        RTK_MARKER in system_message,
-        "Continue wrap should inject RTK instructions into systemMessage",
-    )
 
 
 def verify_goose_wrap(base_env: dict[str, str], project_dir: Path) -> None:
-    """Smoke test: `wrap goose --prepare-only` writes RTK guidance to .goosehints."""
+    """Smoke test: `wrap goose --prepare-only` exits clean (see verify_cline_wrap)."""
     run(
         ["headroom", "wrap", "goose", "--prepare-only", "--port", str(GOOSE_PORT)],
         env=base_env,
         cwd=project_dir,
         timeout=60,
     )
-    goosehints = project_dir / ".goosehints"
-    assert_true(goosehints.exists(), "Goose wrap should create .goosehints")
-    assert_true(
-        RTK_MARKER in goosehints.read_text(encoding="utf-8"),
-        "Goose wrap should inject RTK instructions",
-    )
 
 
 def verify_openhands_wrap(base_env: dict[str, str], project_dir: Path) -> None:
-    """Smoke test: `wrap openhands --prepare-only` exits clean and ensures rtk is present.
+    """Smoke test: `wrap openhands --prepare-only` exits clean.
 
-    OpenHands wires instructions via the OPENHANDS_INSTRUCTIONS env var at launch
-    time (no on-disk artifact), so --prepare-only just exercises the rtk-binary
-    setup path. The env-var wiring is covered by the unit tests.
+    This one is a real regression guard: openhands used to *require* the rtk
+    binary, so once rtk became opt-in the default path exited 1. Nothing is
+    stubbed here, so a reintroduced hard dependency fails the run.
     """
     run(
         ["headroom", "wrap", "openhands", "--prepare-only", "--port", str(OPENHANDS_PORT)],
@@ -904,6 +901,7 @@ def main() -> None:
             verify_continue_wrap(base_env, project_dir)
             verify_goose_wrap(base_env, project_dir)
             verify_openhands_wrap(base_env, project_dir)
+            verify_opencode_wrap(base_env, project_dir, log_dir)
             local_plugin_dir = prepare_local_openclaw_plugin(base_env, tmp_dir)
             verify_openclaw_wrap(base_env, project_dir, local_plugin_dir)
         finally:
@@ -911,6 +909,42 @@ def main() -> None:
             mock_thread.join(timeout=5)
 
     log("All Docker wrap e2e checks passed.")
+
+
+def verify_opencode_wrap(base_env: dict[str, str], project_dir: Path, log_dir: Path) -> None:
+    port = OPENCODE_PORT
+    run(
+        ["headroom", "wrap", "opencode", "--port", str(port), "--", "--help"],
+        env=base_env,
+        cwd=project_dir,
+        timeout=120,
+    )
+    entries = read_jsonl(log_dir / "opencode.jsonl")
+    assert_true(len(entries) > 0, "Opencode shim should have been invoked")
+    env_vars = entries[-1]["env"]
+    assert_true(
+        env_vars.get("OPENCODE_CONFIG_CONTENT") is not None,
+        "Opencode wrap should set OPENCODE_CONFIG_CONTENT",
+    )
+    config = json.loads(env_vars["OPENCODE_CONFIG_CONTENT"])
+    assert_true(
+        config["provider"]["headroom"]["options"]["baseURL"] == f"http://127.0.0.1:{port}/v1",
+        "Opencode wrap should inject headroom provider baseURL",
+    )
+
+    run(
+        ["headroom", "unwrap", "opencode", "--port", str(port)],
+        env=base_env,
+        cwd=project_dir,
+        timeout=120,
+    )
+    config_path = Path(base_env["HOME"]) / ".config" / "opencode" / "opencode.json"
+    if config_path.exists():
+        content = config_path.read_text(encoding="utf-8")
+        assert_true(
+            "headroom" not in content,
+            "Opencode unwrap should remove headroom provider from config",
+        )
 
 
 if __name__ == "__main__":

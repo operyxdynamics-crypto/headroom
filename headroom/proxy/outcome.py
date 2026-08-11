@@ -87,6 +87,12 @@ class RequestOutcome:
     # Prometheus ``cached`` counter and dashboard "response cache" row.
     from_response_cache: bool = False
 
+    # Upstream HTTP status for this request (200 on success or response-cache
+    # hit). When >= 500 (e.g. a 529 Overloaded returned after retry
+    # exhaustion) the funnel records a failed request instead of feeding the
+    # savings/cost stats, so an upstream failure can't inflate save-rate.
+    status_code: int = 200
+
     # ── Timing ────────────────────────────────────────────────────────
     # total_latency_ms: wall-clock end-to-end for this request
     # overhead_ms: time spent in compression dispatch only (subset of total)
@@ -127,8 +133,15 @@ class RequestOutcome:
     num_messages: int = 0
     turn_id: str | None = None
     request_messages: list[dict[str, Any]] | None = None
+    # Post-compression messages actually sent upstream, paired with
+    # ``request_messages`` (pre-compression) so consumers can diff the two.
+    # Only populated when a caller threads in the pre-compression snapshot
+    # (``original_messages``); otherwise ``request_messages`` carries the sent
+    # body for backward compatibility and this stays ``None``.
+    compressed_messages: list[dict[str, Any]] | None = None
     tags: dict[str, str] = field(default_factory=dict)
     client: str | None = None
+    project: str | None = None
 
     # ── Derived (computed once, no caching needed — properties are cheap) ─
 
@@ -200,6 +213,7 @@ class RequestOutcome:
         ttfb_ms: float = 0.0,
         pipeline_timing: dict[str, float] | None = None,
         waste_signals: dict[str, int] | None = None,
+        original_messages: list[dict] | None = None,
     ) -> RequestOutcome:
         """Construct an outcome from the locals available at streaming
         finalize. Three streaming finalizers
@@ -222,6 +236,48 @@ class RequestOutcome:
         """
         from headroom.proxy.helpers import compute_turn_id
 
+        request_items = body.get("messages")
+        turn_messages = request_items
+        if request_items is None:
+            request_items = body.get("contents", [])
+            if isinstance(request_items, list):
+                turn_messages = []
+                for item in request_items:
+                    if not isinstance(item, dict):
+                        continue
+                    parts = item.get("parts")
+                    text = ""
+                    if isinstance(parts, list):
+                        text = "\n".join(
+                            str(part.get("text"))
+                            for part in parts
+                            if isinstance(part, dict) and part.get("text")
+                        )
+                    role = "assistant" if item.get("role") == "model" else "user"
+                    turn_messages.append({"role": role, "content": text})
+        system = body.get("system")
+        if system is None:
+            system = body.get("systemInstruction")
+
+        # ``request_items`` is ``body["messages"]`` (or ``body["contents"]``
+        # for Gemini, falling back to ``[]``) — the post-compression list the
+        # caller already mutated in place before finalize. When a
+        # caller threads in ``original_messages`` (the pre-compression
+        # snapshot), log it as ``request_messages`` and the sent body as
+        # ``compressed_messages`` so the two sides stay diffable. Callers that
+        # don't thread it in (gemini ``contents``, OpenAI-via-backend) keep the
+        # prior behaviour: sent body under ``request_messages``, no compressed
+        # side. Both sides share the ``log_full_messages`` gate.
+        if not log_full_messages:
+            log_request_messages = None
+            log_compressed_messages = None
+        elif original_messages is not None:
+            log_request_messages = original_messages
+            log_compressed_messages = request_items
+        else:
+            log_request_messages = request_items
+            log_compressed_messages = None
+
         return cls(
             request_id=request_id,
             provider=provider,
@@ -243,11 +299,12 @@ class RequestOutcome:
             pipeline_timing=pipeline_timing,
             transforms_applied=tuple(transforms_applied),
             waste_signals=waste_signals,
-            num_messages=len(body.get("messages", [])),
-            turn_id=compute_turn_id(model, body.get("system"), body.get("messages")),
+            num_messages=len(request_items) if isinstance(request_items, list) else 0,
+            turn_id=compute_turn_id(model, system, turn_messages),
             tags=tags or {},
             client=client,
-            request_messages=body.get("messages") if log_full_messages else None,
+            request_messages=log_request_messages,
+            compressed_messages=log_compressed_messages,
         )
 
 
@@ -266,6 +323,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
          (skipped when logger is None, i.e. ``--no-request-logging``)
       4. structured PERF log line — consumed by ``headroom perf``
 
+    A failure outcome (``status_code >= 500``, e.g. a 529 surfaced after retry
+    exhaustion) short-circuits before these four effects: it records a failed
+    request and returns, so an upstream failure cannot feed the success stats.
+
     Takes the handler as a free argument rather than ``self`` so this
     function is callable from:
     * ``HeadroomProxy._record_request_outcome`` (production)
@@ -278,8 +339,62 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     and is awaitable-compatible. We could lift this to a typing.Protocol
     if/when another contract surface emerges, but YAGNI.
     """
+    from headroom.copilot_auth import consume_request_routed_to_copilot
     from headroom.proxy.cost import _summarize_transforms
     from headroom.proxy.models import RequestLog
+    from headroom.proxy.project_context import get_current_project
+
+    # GitHub Copilot: requests routed to the Copilot API travel on the OpenAI or
+    # Anthropic wire, so the handlers stamp the wire provider. Relabel to
+    # "copilot" here — the single outcome funnel — so the dashboard shows the
+    # real upstream instead of "openai"/"anthropic". Keyed on the per-request
+    # flag set in build_copilot_upstream_url; never touches non-Copilot traffic.
+    # Done before the 5xx guard so a failed Copilot request is attributed too.
+    # consume_* reads AND clears the flag (called unconditionally via short-circuit
+    # order) so it cannot leak onto a later outcome in the same execution context.
+    if consume_request_routed_to_copilot() and outcome.provider in ("openai", "anthropic"):
+        import dataclasses
+
+        outcome = dataclasses.replace(outcome, provider="copilot")
+
+    # Upstream failure (>= 500, e.g. a 529 Overloaded surfaced after retry
+    # exhaustion) must not feed the savings/cost/log success stats; that would
+    # let a failed request inflate the save-rate. Record it as failed and stop,
+    # mirroring the pre-passthrough behaviour where an exhausted 5xx raised and
+    # was counted via record_failed. 4xx stay on the normal funnel: they are
+    # client errors the proxy still served.
+    if outcome.status_code >= 500:
+        await handler.metrics.record_failed(provider=outcome.provider)
+        return
+
+    # Output-shaping savings ledger (counterfactual estimator). The shaper
+    # tags each request's (arm, stratum) onto ``transforms_applied``; feed the
+    # observed output tokens to the recorder so it can produce an honest
+    # reduction estimate. Best-effort: never let bookkeeping break a response.
+    output_tokens_saved_est = 0
+    if any(str(t).startswith("output_shaper:") for t in outcome.transforms_applied):
+        try:
+            from headroom.proxy.output_savings import get_recorder
+
+            _rec = get_recorder()
+            _rec.record_from_labels(outcome.transforms_applied, outcome.output_tokens)
+            output_tokens_saved_est = _rec.estimate_request_savings(
+                outcome.transforms_applied, outcome.output_tokens
+            )
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+    # Project attribution: explicit outcome field wins, else the value the
+    # HTTP middleware / WS accept captured from ``X-Headroom-Project``.
+    project = outcome.project or get_current_project()
+
+    # Tool-schema savings (deferral + turn-hook tool shrink) live in per-request
+    # tags and never move tok_before/after; aggregate them into Metrics so the
+    # session summary / cost summary / all-layers total can surface the layer.
+    _otags = outcome.tags or {}
+    tool_search_saved = int(_otags.get("tool_search_deferred_tokens", 0) or 0) + int(
+        _otags.get("turn_hook_tools_saved_tokens", 0) or 0
+    )
 
     # 1. Prometheus / SavingsTracker.
     await handler.metrics.record_request(
@@ -300,6 +415,10 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         cache_write_1h_tokens=outcome.cache_write_1h_tokens,
         uncached_input_tokens=outcome.uncached_input_tokens,
         attempted_input_tokens=outcome.attempted_input_tokens,
+        output_tokens_saved=output_tokens_saved_est,
+        project=project,
+        client=outcome.client,
+        tool_search_saved=tool_search_saved,
     )
 
     # 2. Cost tracker (optional).
@@ -314,6 +433,7 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
             cache_write_5m_tokens=outcome.cache_write_5m_tokens,
             cache_write_1h_tokens=outcome.cache_write_1h_tokens,
             uncached_tokens=outcome.uncached_input_tokens,
+            output_tokens=outcome.output_tokens,
         )
 
     # 3. Per-request log (optional). The ``client`` outcome field is
@@ -326,6 +446,8 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
         log_tags = dict(outcome.tags)
         if outcome.client:
             log_tags["client"] = outcome.client
+        if project:
+            log_tags["project"] = project
         request_logger.log(
             RequestLog(
                 request_id=outcome.request_id,
@@ -341,9 +463,13 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
                 total_latency_ms=outcome.total_latency_ms,
                 tags=log_tags,
                 cache_hit=outcome.cache_hit,
+                cache_read_tokens=outcome.cache_read_tokens,
+                cache_write_tokens=outcome.cache_write_tokens,
+                uncached_input_tokens=outcome.uncached_input_tokens,
                 transforms_applied=list(outcome.transforms_applied),
                 waste_signals=outcome.waste_signals,
                 request_messages=outcome.request_messages,
+                compressed_messages=outcome.compressed_messages,
                 turn_id=outcome.turn_id,
             )
         )
@@ -353,14 +479,27 @@ async def emit_request_outcome(handler: Any, outcome: RequestOutcome) -> None:
     #    line unchanged, and gives ``headroom perf --client X``
     #    parsers a clean key to filter on.
     client_part = f" client={outcome.client}" if outcome.client else ""
+    # Tool-schema savings are tracked separately from message compression: tool
+    # deferral (defer_loading) and turn-hook tool shrink don't move tok_before/after
+    # (those count messages only), so a tool-heavy turn shows tok_saved=0 while
+    # genuinely saving thousands of tool-schema tokens. Surface it as its own field
+    # so `headroom perf` / log readers see the whole picture.
+    _tags = outcome.tags or {}
+    tool_saved = int(_tags.get("tool_search_deferred_tokens", 0) or 0) + int(
+        _tags.get("turn_hook_tools_saved_tokens", 0) or 0
+    )
     logger.info(
         f"[{outcome.request_id}] PERF "
         f"model={outcome.model} msgs={outcome.num_messages} "
         f"tok_before={outcome.original_tokens} tok_after={outcome.optimized_tokens} "
         f"tok_saved={outcome.tokens_saved} "
+        f"tool_saved={tool_saved} "
         f"cache_read={outcome.cache_read_tokens} cache_write={outcome.cache_write_tokens} "
         f"cache_hit_pct={outcome.cache_hit_pct} "
         f"opt_ms={outcome.overhead_ms:.0f} "
+        f"total_ms={outcome.total_latency_ms:.0f} "
+        f"tok_out={outcome.output_tokens} "
+        f"ttfb_ms={outcome.ttfb_ms:.0f} "
         f"transforms={_summarize_transforms(list(outcome.transforms_applied))}"
         f"{client_part}"
     )
